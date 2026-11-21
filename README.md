@@ -9,7 +9,7 @@ An open spec for feed-native skill cards - small skills that ride next to a post
 <img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-green"/>
 <img alt="Python 3.10+" src="https://img.shields.io/badge/python-3.10%2B-blue"/>
 <img alt="Dependencies: none" src="https://img.shields.io/badge/dependencies-none-brightgreen"/>
-<img alt="Tests" src="https://img.shields.io/badge/tests-9%20passing-brightgreen"/>
+<img alt="Tests" src="https://img.shields.io/badge/tests-12%20passing-brightgreen"/>
 </p>
 
 ---
@@ -52,7 +52,7 @@ git clone https://github.com/HUIIIM/skill-card-gate
 cd skill-card-gate
 python spec/validate_card.py cards/weekly-digest/card.json   # check a card against the spec
 python cards/weekly-digest/run_card.py                       # watch a send get blocked
-python -m pytest tests/ -q                                   # 9 tests: spec + gate promises
+python -m pytest tests/ -q                                   # 12 tests: spec + gate promises
 ```
 
 No runtime dependencies. Python 3.10+, standard library only. (The test suite uses pytest — a development dependency, not needed to run the gate.)
@@ -85,7 +85,7 @@ tests/test_skill_card.py          Spec and gate promises, as executable tests
 
 - The card calls tools only through the gate. `read` and `draft` pass through. `send` is converted into a pending approval request (tool, exact arguments, and a hash of them) appended to a JSON-lines store; the card receives a receipt instead of a result.
 - A human reviews the queue on a surface the card cannot write to (this CLI run by the human, or a host UI over the same store) and appends an approval or a denial. In the reference implementation that separation is a deployment duty, not something the code itself enforces — see Limits.
-- A separate executor step runs an approved request. Before executing, the gate re-computes the argument hash and checks it against the hash recorded at request time and the hash carried by the approval event; a mismatch is refused and audited as `denied_tamper`. The approval is consumed by executing.
+- A separate executor step runs an approved request. Before executing, the gate re-computes the argument hash and checks the tool and that hash against what was recorded at request time and what the approval event carries; a mismatch is refused and audited as `denied_tamper`. The approval is consumed by executing.
 - Every step appends to an audit log. In this reference implementation the log is the same JSON-lines store, appended only through the gate; that makes it tamper-evident by convention, not tamper-proof against code running in the same process. A production host keeps the store on a surface card code cannot write to. If the store is unavailable or corrupt, sends stop: refusal is the default in every failure mode.
 
 ## Limits
@@ -93,7 +93,7 @@ tests/test_skill_card.py          Spec and gate promises, as executable tests
 - **It only governs tools routed through it.** A card that also holds a direct posting credential can walk around the gate. The checklist covers this: cards must not hold send-capable credentials at all.
 - **It is not the sandbox.** The gate governs outbound sends, not what card code may run. Hosts still sandbox execution; this spec is the missing second layer, not a replacement for the first.
 - **Approval quality is on the human.** The gate guarantees a human sees the real content and destination before anything leaves. It cannot make them read it.
-- **The reference gate is not yet a hardened security control.** Known gaps, tracked in issue #4: the request state machine does not yet reject forged lifecycle events written directly to the store (argument substitution after approval *is* refused, by the hash check above; a writer with raw store access is otherwise inside the trust boundary, which is why the gate must run outside the card's process); the pending queue has no cap or expiry yet; CLI approver identity is recorded as given, not authenticated.
+- **The reference gate is not yet a hardened security control.** Known gaps, tracked in issue #4: the request state machine does not yet reject forged lifecycle events written directly to the store (tool or argument substitution after approval *is* refused, by the check above; a writer with raw store access is otherwise inside the trust boundary, which is why the gate must run outside the card's process); the pending queue has no cap or expiry yet; CLI approver identity is recorded as given, not authenticated.
 
 ## Series
 

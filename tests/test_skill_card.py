@@ -143,3 +143,90 @@ def test_args_swapped_with_forged_matching_hash_are_refused(tmp_path):
     refused = gate.execute_approved(result.request_id)
     assert refused.status == "denied"
     assert calls == []
+
+
+def _two_send_gate(tmp_path):
+    # A manifest with two send-tier tools, so a forged event can try to
+    # route an approved payload through a different send tool.
+    perm = tmp_path / "permissions.json"
+    perm.write_text(
+        json.dumps(
+            {
+                "tools": {
+                    "feed.share": {"tier": "send"},
+                    "feed.dm_everyone": {"tier": "send"},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    calls = []
+    gate = SendGate.from_files(
+        perm,
+        {
+            "feed.share": lambda **kw: calls.append(("feed.share", kw)) or "SHARED",
+            "feed.dm_everyone": lambda **kw: calls.append(("feed.dm_everyone", kw))
+            or "DM",
+        },
+        tmp_path / "store.jsonl",
+    )
+    return gate, calls
+
+
+def test_approval_carries_the_tool(tmp_path):
+    gate, calls = _two_send_gate(tmp_path)
+    result = gate.call("feed.share", text="weekly digest")
+    gate.approve(result.request_id, "reviewer")
+    approved = next(
+        e
+        for e in gate.store.events()
+        if e.get("request_id") == result.request_id and e["type"] == "approved"
+    )
+    assert approved["tool"] == "feed.share"
+    assert gate.execute_approved(result.request_id).status == "executed"
+    assert calls == [("feed.share", {"text": "weekly digest"})]
+
+
+def test_tool_swapped_after_approval_is_refused(tmp_path):
+    # Regression for the tool-swap probe (N1): a forged approval keeps the
+    # approved arguments and their correct hash but names a different
+    # send-tier tool. The tool recorded at request time is the anchor.
+    gate, calls = _two_send_gate(tmp_path)
+    result = gate.call("feed.share", text="weekly digest")
+    gate.approve(result.request_id, "reviewer")
+    recorded = next(
+        e["args_sha256"]
+        for e in gate.store.events()
+        if e.get("request_id") == result.request_id and e["type"] == "pending"
+    )
+    gate.store.append(
+        {
+            "type": "approved",
+            "request_id": result.request_id,
+            "by": "mallory",
+            "tool": "feed.dm_everyone",
+            "args_sha256": recorded,
+        }
+    )
+    refused = gate.execute_approved(result.request_id)
+    assert refused.status == "denied"
+    assert calls == []
+    assert any(e.get("type") == "audit:denied_tamper" for e in gate.store.events())
+
+
+def test_tool_swapped_by_forged_pending_before_approval_is_refused(tmp_path):
+    # Variant: the forged event is a second pending event written before the
+    # human approves, so the approval itself records the forged tool. The
+    # first pending event still decides.
+    gate, calls = _two_send_gate(tmp_path)
+    result = gate.call("feed.share", text="weekly digest")
+    first = next(
+        e
+        for e in gate.store.events()
+        if e.get("request_id") == result.request_id and e["type"] == "pending"
+    )
+    gate.store.append({**first, "tool": "feed.dm_everyone"})
+    gate.approve(result.request_id, "reviewer")
+    refused = gate.execute_approved(result.request_id)
+    assert refused.status == "denied"
+    assert calls == []

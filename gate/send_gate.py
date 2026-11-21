@@ -190,10 +190,11 @@ class SendGate:
                 "request_id": request_id,
                 "by": approver,
                 "at": self._clock(),
-                # The approval carries the hash of the exact arguments it
-                # approves, so execution can verify all three agree: the
-                # hash recorded at request time, the hash the approval
-                # carries, and the hash of the arguments about to run.
+                # The approval carries the tool and the hash of the exact
+                # arguments it approves, so execution can verify all three
+                # agree: what was recorded at request time, what the
+                # approval carries, and what is about to run.
+                "tool": state.get("tool"),
                 "args_sha256": state.get("args_sha256"),
             }
         )
@@ -224,12 +225,12 @@ class SendGate:
             return GateResult(
                 "denied", tool, f"request is {state.get('last_event')}, not approved"
             )
-        # The approval is bound to the exact arguments recorded at request
-        # time. Folded state alone cannot be trusted for this: a later
-        # event carrying different args would silently replace them. So
-        # verify three ways against the per-event record — the hash in
-        # the first pending event (the anchor), the hash the approval
-        # event carries, and the hash of the arguments about to run.
+        # The approval is bound to the exact tool and arguments recorded at
+        # request time. Folded state alone cannot be trusted for this: a
+        # later event carrying a different tool or different args would
+        # silently replace them. So verify three ways against the
+        # per-event record: the first pending event (the anchor), the
+        # approval event, and the tool and arguments about to run.
         try:
             events = [
                 e for e in self.store.events() if e.get("request_id") == request_id
@@ -237,25 +238,29 @@ class SendGate:
         except Exception as exc:
             self._audit("store_unavailable", request_id=request_id)
             return GateResult("denied", tool, f"approval store unavailable: {exc}")
-        recorded = next(
-            (e.get("args_sha256") for e in events if e.get("type") == "pending"), None
+        anchor = next((e for e in events if e.get("type") == "pending"), {})
+        approval = next(
+            (e for e in reversed(events) if e.get("type") == "approved"), {}
         )
-        approved_hash = next(
-            (e.get("args_sha256") for e in reversed(events) if e.get("type") == "approved"),
-            None,
-        )
+        recorded = anchor.get("args_sha256")
+        approved_hash = approval.get("args_sha256")
         actual = _hash_args(state.get("args", {}))
+        recorded_tool = anchor.get("tool")
+        approved_tool = approval.get("tool")
         if (
             recorded is None
             or actual != recorded
             or (approved_hash is not None and approved_hash != recorded)
+            or not recorded_tool
+            or tool != recorded_tool
+            or (approved_tool is not None and approved_tool != recorded_tool)
         ):
             self._audit("denied_tamper", tool=tool, request_id=request_id)
             return GateResult(
                 "denied",
                 tool,
-                "argument hash mismatch: the arguments to execute do not match "
-                "the arguments recorded when the request was approved",
+                "request mismatch: the tool or arguments to execute do not match "
+                "the tool and arguments recorded when the request was approved",
             )
         value = self._execute(tool, state.get("args", {}))
         self.store.append({"type": "sent", "request_id": request_id, "at": self._clock()})
