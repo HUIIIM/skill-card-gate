@@ -9,7 +9,7 @@ An open spec for feed-native skill cards - small skills that ride next to a post
 <img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-green"/>
 <img alt="Python 3.10+" src="https://img.shields.io/badge/python-3.10%2B-blue"/>
 <img alt="Dependencies: none" src="https://img.shields.io/badge/dependencies-none-brightgreen"/>
-<img alt="Tests" src="https://img.shields.io/badge/tests-28%20passing-brightgreen"/>
+<img alt="Tests" src="https://img.shields.io/badge/tests-44%20passing-brightgreen"/>
 </p>
 
 ---
@@ -52,7 +52,7 @@ git clone https://github.com/HUIIIM/skill-card-gate
 cd skill-card-gate
 python spec/validate_card.py cards/weekly-digest/card.json   # check a card against the spec
 python cards/weekly-digest/run_card.py                       # watch a send get blocked
-python -m pytest tests/ -q                                   # 28 tests: spec + gate promises
+python -m pytest tests/ -q                                   # 44 tests + 2 known-gap xfails
 ```
 
 No runtime dependencies. Python 3.10+, standard library only. (The test suite uses pytest — a development dependency, not needed to run the gate.)
@@ -79,7 +79,10 @@ gate/send_gate.py                 The send gate (derived from HUIIIM/agent-send-
 cards/weekly-digest/card.json     A conforming card manifest, also the file the gate enforces
 cards/weekly-digest/run_card.py   The runnable story above, with fake executors
 CHECKLIST.md                      Pre-publish self-audit for card authors and hosts
+docs/THREAT_MODEL.md              Trust boundary, threats, and the test behind each one
 tests/test_skill_card.py          Spec and gate promises, as executable tests
+tests/test_gate_contract.py       The gate's basic contract, restored from agent-send-gate
+tests/test_llm06.py               Prompt-injection and excessive-agency tests
 ```
 
 ## How it works
@@ -94,6 +97,7 @@ tests/test_skill_card.py          Spec and gate promises, as executable tests
 ## Limits
 
 - **It only governs tools routed through it.** A card that also holds a direct posting credential can walk around the gate. The checklist covers this: cards must not hold send-capable credentials at all.
+- **Known gaps are tracked as tests.** `docs/THREAT_MODEL.md` lists every threat with its status, and each open gap is a strict `xfail` test in `tests/test_llm06.py`.
 - **It is not the sandbox.** The gate governs outbound sends, not what card code may run. Hosts still sandbox execution; this spec is the missing second layer, not a replacement for the first.
 - **Approval quality is on the human.** The gate guarantees a human sees the real content and destination before anything leaves. It cannot make them read it.
 - **The reference gate is not yet a hardened security control.** Known gaps, tracked in issue #4: a writer with raw store access can still append a correctly chained approval line for a request nobody approved (tool or argument substitution, replay after a send, and concurrent double execution *are* refused; approvals are not yet authenticated, so a writer with raw store access is inside the trust boundary, which is why the gate must run outside the card's process); the lock is a local file lock, so the store must not be shared across hosts without a database-backed store; the pending queue has no cap or expiry yet; CLI approver identity is recorded as given, not authenticated.
