@@ -54,7 +54,7 @@ EXECUTORS = {
 
 
 def make_gate() -> SendGate:
-    return SendGate.from_files(HERE / "permissions.json", EXECUTORS, STORE)
+    return SendGate.from_files(HERE / "card.json", EXECUTORS, STORE)
 
 
 def main(argv: list[str]) -> int:

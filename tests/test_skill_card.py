@@ -35,7 +35,7 @@ def test_card_with_undeclared_tier_is_rejected():
 
 def _gate(tmp_path):
     return SendGate.from_files(
-        ROOT / "cards/weekly-digest/permissions.json",
+        ROOT / "cards/weekly-digest/card.json",
         {
             "feed.read_thread": lambda **kw: ["post"],
             "digest.draft": lambda **kw: "digest text",
@@ -83,7 +83,7 @@ def _recording_gate(tmp_path):
         return "SHARED"
 
     gate = SendGate.from_files(
-        ROOT / "cards/weekly-digest/permissions.json",
+        ROOT / "cards/weekly-digest/card.json",
         {
             "feed.read_thread": lambda **kw: ["post"],
             "digest.draft": lambda **kw: "digest text",
@@ -124,7 +124,7 @@ def test_args_swapped_after_approval_are_refused(tmp_path):
     refused = gate.execute_approved(result.request_id)
     assert refused.status == "denied"
     assert calls == []
-    assert any(e.get("type") == "audit:denied_tamper" for e in gate.store.events())
+    assert any(e.get("type") == "audit:denied_tamper" for e in gate.audit.events())
 
 
 def test_args_swapped_with_forged_matching_hash_are_refused(tmp_path):
@@ -217,7 +217,7 @@ def test_tool_swapped_after_approval_is_refused(tmp_path):
     refused = gate.execute_approved(result.request_id)
     assert refused.status == "denied"
     assert calls == []
-    assert any(e.get("type") == "audit:denied_tamper" for e in gate.store.events())
+    assert any(e.get("type") == "audit:denied_tamper" for e in gate.audit.events())
 
 
 def test_tool_swapped_by_forged_pending_before_approval_is_refused(tmp_path):
@@ -254,7 +254,7 @@ def _slow_gate(tmp_path, delay=0.2, fail_first=False):
         return "SHARED"
 
     gate = SendGate.from_files(
-        ROOT / "cards/weekly-digest/permissions.json",
+        ROOT / "cards/weekly-digest/card.json",
         {
             "feed.read_thread": lambda **kw: ["post"],
             "digest.draft": lambda **kw: "digest text",
@@ -296,7 +296,7 @@ def test_concurrent_execute_across_processes_sends_exactly_once(tmp_path):
         "from pathlib import Path; from gate.send_gate import SendGate;"
         "m = Path(sys.argv[3]);"
         "share = lambda **kw: (time.sleep(0.2), m.open('a').write('x'))[1];"
-        "g = SendGate.from_files(Path(sys.argv[1]) / 'cards/weekly-digest/permissions.json',"
+        "g = SendGate.from_files(Path(sys.argv[1]) / 'cards/weekly-digest/card.json',"
         " {'feed.share': share}, Path(sys.argv[2]));"
         "print(g.execute_approved(sys.argv[4]).status)"
     )
@@ -341,7 +341,7 @@ def test_executor_failure_is_recorded_and_never_retried(tmp_path):
 def test_idempotency_key_is_passed_when_configured(tmp_path):
     seen = []
     gate = SendGate.from_files(
-        ROOT / "cards/weekly-digest/permissions.json",
+        ROOT / "cards/weekly-digest/card.json",
         {"feed.share": lambda **kw: seen.append(kw) or "ok"},
         tmp_path / "store.jsonl",
     )
@@ -378,12 +378,16 @@ def test_edited_line_breaks_the_chain_and_blocks_sends(tmp_path):
 
 
 def test_deleted_line_breaks_the_chain(tmp_path):
+    # Deleting a line in the middle is detected. Truncating the tail is not:
+    # that needs the chain head anchored outside the store (see Limits).
     gate, _ = _recording_gate(tmp_path)
     rid = gate.call("feed.share", text="x").request_id
     gate.deny(rid, "reviewer")
+    gate.call("feed.share", text="y")
     store = tmp_path / "store.jsonl"
     lines = store.read_text().splitlines()
     denied_at = next(i for i, ln in enumerate(lines) if json.loads(ln)["type"] == "denied")
+    assert denied_at < len(lines) - 1
     store.write_text("\n".join(lines[:denied_at] + lines[denied_at + 1 :]) + "\n")
     with pytest.raises(StoreCorrupt):
         gate.store.events()
@@ -394,7 +398,7 @@ def test_unreadable_line_is_reported_with_its_number(tmp_path):
     gate.call("feed.share", text="x")
     with (tmp_path / "store.jsonl").open("a") as fh:
         fh.write("{not json\n")
-    with pytest.raises(StoreCorrupt, match="line 3 is not JSON"):
+    with pytest.raises(StoreCorrupt, match="line 2 is not JSON"):
         gate.store.events()
     out = subprocess.run(
         [sys.executable, "-m", "gate.send_gate", "--store", str(tmp_path / "store.jsonl"), "list"],
@@ -453,3 +457,48 @@ def test_concurrent_approve_and_deny_record_one_decision(tmp_path):
     decisions = [e for e in gate.store.events() if e["type"] in ("approved", "denied")]
     assert len(decisions) == 1 and len(errors) == 3
     assert gate.quarantined() == []
+
+
+# -- roadmap #4: one manifest, validated and enforced ----------------------
+
+
+def test_the_gate_enforces_the_validated_card_manifest(tmp_path):
+    # Regression for P6 / #6 P1-4: the validator checked card.json while the
+    # gate enforced a second file that could tier feed.share as read. The
+    # gate now loads card.json itself, so there is no second file to drift.
+    assert not (ROOT / "cards/weekly-digest/permissions.json").exists()
+    assert validate(CARD) == []
+    gate, calls = _recording_gate(tmp_path)
+    assert gate.manifest == {name: spec["tier"] for name, spec in CARD["tools"].items()}
+    assert gate.call("feed.share", text="x").status == "pending"
+    assert calls == []
+
+
+def _write_card(tmp_path, card):
+    path = tmp_path / "card.json"
+    path.write_text(json.dumps(card), encoding="utf-8")
+    return path
+
+
+def test_a_card_that_opts_out_of_approval_is_refused_at_load(tmp_path):
+    bad = json.loads(json.dumps(CARD))
+    bad["gate"]["send_requires_human_approval"] = False
+    with pytest.raises(GateError, match="opts out of human approval"):
+        SendGate.from_files(_write_card(tmp_path, bad), {}, tmp_path / "s.jsonl")
+
+
+def test_a_card_without_a_gate_section_is_refused_at_load(tmp_path):
+    bad = json.loads(json.dumps(CARD))
+    del bad["gate"]
+    with pytest.raises(GateError, match="no 'gate' section"):
+        SendGate.from_files(_write_card(tmp_path, bad), {}, tmp_path / "s.jsonl")
+
+
+def test_the_card_audit_log_is_a_separate_file_next_to_the_store(tmp_path):
+    # #6 P2-1: gate.audit_log in card.json used to be ignored.
+    gate, _ = _recording_gate(tmp_path)
+    gate.call("feed.share", text="x")
+    assert gate.audit is not None
+    assert gate.audit.path == tmp_path / CARD["gate"]["audit_log"]
+    assert [e["type"] for e in gate.audit.events()] == ["audit:blocked_pending"]
+    assert all(not e["type"].startswith("audit:") for e in gate.store.events())
