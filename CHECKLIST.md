@@ -34,8 +34,10 @@ before a card is published or a host enables third-party cards.
       (Reference gate status: the tool and argument hash are verified at
       execution and a mismatch is refused; execution is claimed under an
       exclusive store lock, so replays and concurrent executes are
-      denied, and a failed send is never retried. Approvals are not yet
-      authenticated, so a forged approval line still passes; until that
+      denied, and a failed send is never retried. Out-of-order events
+      quarantine the request, and the store is hash-chained, so edits
+      and deletions are detected. Approvals are not yet authenticated,
+      so a correctly chained forged approval still passes; until that
       lands, the store must be writable only by trusted host code.)
 - [ ] The audit log is append-only from the card's point of view, and a
       missing or corrupt store blocks sends instead of waving them

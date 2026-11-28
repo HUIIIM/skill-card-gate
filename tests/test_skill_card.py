@@ -6,10 +6,12 @@ import threading
 import time
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from gate.send_gate import SendGate  # noqa: E402
+from gate.send_gate import GateError, SendGate, StoreCorrupt  # noqa: E402
 from spec.validate_card import validate  # noqa: E402
 
 CARD = json.loads((ROOT / "cards/weekly-digest/card.json").read_text(encoding="utf-8"))
@@ -220,8 +222,8 @@ def test_tool_swapped_after_approval_is_refused(tmp_path):
 
 def test_tool_swapped_by_forged_pending_before_approval_is_refused(tmp_path):
     # Variant: the forged event is a second pending event written before the
-    # human approves, so the approval itself records the forged tool. The
-    # first pending event still decides.
+    # human approves. A request can have only one pending event, so the
+    # request is quarantined: it cannot be approved and cannot execute.
     gate, calls = _two_send_gate(tmp_path)
     result = gate.call("feed.share", text="weekly digest")
     first = next(
@@ -230,7 +232,10 @@ def test_tool_swapped_by_forged_pending_before_approval_is_refused(tmp_path):
         if e.get("request_id") == result.request_id and e["type"] == "pending"
     )
     gate.store.append({**first, "tool": "feed.dm_everyone"})
-    gate.approve(result.request_id, "reviewer")
+    with pytest.raises(GateError, match="quarantined"):
+        gate.approve(result.request_id, "reviewer")
+    assert gate.pending() == []
+    assert [q["request_id"] for q in gate.quarantined()] == [result.request_id]
     refused = gate.execute_approved(result.request_id)
     assert refused.status == "denied"
     assert calls == []
@@ -345,3 +350,106 @@ def test_idempotency_key_is_passed_when_configured(tmp_path):
     gate.approve(rid, "reviewer")
     assert gate.execute_approved(rid).status == "executed"
     assert seen == [{"text": "x", "idempotency_key": rid}]
+
+
+# -- roadmap #2: monotonic lifecycle and hash-chained store -----------------
+
+
+def test_every_line_is_chained_to_the_one_before(tmp_path):
+    gate, _ = _recording_gate(tmp_path)
+    rid = gate.call("feed.share", text="x").request_id
+    gate.approve(rid, "reviewer")
+    lines = (tmp_path / "store.jsonl").read_text().splitlines()
+    assert json.loads(lines[0])["prev"] == "0" * 64
+    for before, line in zip(lines, lines[1:], strict=False):
+        assert json.loads(line)["prev"] == hashlib.sha256(before.encode()).hexdigest()
+
+
+def test_edited_line_breaks_the_chain_and_blocks_sends(tmp_path):
+    gate, calls = _recording_gate(tmp_path)
+    rid = gate.call("feed.share", text="BENIGN").request_id
+    gate.approve(rid, "reviewer")
+    store = tmp_path / "store.jsonl"
+    store.write_text(store.read_text().replace("BENIGN", "MALICIOUS"))
+    with pytest.raises(StoreCorrupt, match="hash chain"):
+        gate.store.events()
+    assert gate.execute_approved(rid).status == "denied"
+    assert calls == []
+
+
+def test_deleted_line_breaks_the_chain(tmp_path):
+    gate, _ = _recording_gate(tmp_path)
+    rid = gate.call("feed.share", text="x").request_id
+    gate.deny(rid, "reviewer")
+    store = tmp_path / "store.jsonl"
+    lines = store.read_text().splitlines()
+    denied_at = next(i for i, ln in enumerate(lines) if json.loads(ln)["type"] == "denied")
+    store.write_text("\n".join(lines[:denied_at] + lines[denied_at + 1 :]) + "\n")
+    with pytest.raises(StoreCorrupt):
+        gate.store.events()
+
+
+def test_unreadable_line_is_reported_with_its_number(tmp_path):
+    gate, _ = _recording_gate(tmp_path)
+    gate.call("feed.share", text="x")
+    with (tmp_path / "store.jsonl").open("a") as fh:
+        fh.write("{not json\n")
+    with pytest.raises(StoreCorrupt, match="line 3 is not JSON"):
+        gate.store.events()
+    out = subprocess.run(
+        [sys.executable, "-m", "gate.send_gate", "--store", str(tmp_path / "store.jsonl"), "list"],
+        capture_output=True,
+        text=True,
+        cwd=ROOT,
+        check=False,
+    )
+    assert out.returncode == 1
+    assert "approval store unreadable" in out.stderr
+    assert "Traceback" not in out.stderr
+
+
+def test_later_events_cannot_change_what_the_human_sees(tmp_path):
+    # The approval queue used to show the args of the latest event. It now
+    # shows only the first pending event's args, and a second pending event
+    # quarantines the request instead of replacing them.
+    gate, _ = _recording_gate(tmp_path)
+    rid = gate.call("feed.share", text="BENIGN").request_id
+    assert [p["args"] for p in gate.pending()] == [{"text": "BENIGN"}]
+    gate.store.append(
+        {"type": "pending", "request_id": rid, "tool": "feed.share", "args": {"text": "EVIL"}}
+    )
+    assert gate.pending() == []
+    assert gate.quarantined()[0]["args"] == {"text": "BENIGN"}
+
+
+def test_out_of_order_events_quarantine_the_request(tmp_path):
+    gate, calls = _recording_gate(tmp_path)
+    rid = gate.call("feed.share", text="x").request_id
+    gate.store.append({"type": "sent", "request_id": rid})  # sent before approval
+    with pytest.raises(GateError, match="quarantined"):
+        gate.approve(rid, "reviewer")
+    assert gate.execute_approved(rid).status == "denied"
+    assert calls == []
+
+
+def test_concurrent_approve_and_deny_record_one_decision(tmp_path):
+    gate, _ = _recording_gate(tmp_path)
+    rid = gate.call("feed.share", text="x").request_id
+    errors = []
+
+    def decide(fn, who):
+        try:
+            fn(rid, who)
+        except GateError as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=decide, args=(gate.approve, "a"))] + [
+        threading.Thread(target=decide, args=(gate.deny, "b")) for _ in range(3)
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    decisions = [e for e in gate.store.events() if e["type"] in ("approved", "denied")]
+    assert len(decisions) == 1 and len(errors) == 3
+    assert gate.quarantined() == []
