@@ -1,0 +1,25 @@
+[project]
+name = "skill-card-gate"
+version = "0.1.0"
+description = "Feed-native skill cards with a built-in send gate."
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = []
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+# An explicit rule set, so results do not depend on the ruff build's defaults.
+select = ["E", "F", "W", "I", "B", "UP"]
+
+[tool.mypy]
+python_version = "3.10"
+files = ["gate", "spec", "tests"]
+explicit_package_bases = true
+warn_unused_ignores = true
+warn_redundant_casts = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

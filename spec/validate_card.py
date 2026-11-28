@@ -67,8 +67,10 @@ def main(argv: list[str]) -> int:
         for err in errors:
             print(f"invalid: {err}")
         return 1
-    print(f"valid: {manifest['card']['id']} v{manifest['card']['version']} "
-          f"({len(manifest['tools'])} tools declared)")
+    print(
+        f"valid: {manifest['card']['id']} v{manifest['card']['version']} "
+        f"({len(manifest['tools'])} tools declared)"
+    )
     return 0
 
 
