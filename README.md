@@ -9,7 +9,7 @@ An open spec for feed-native skill cards - small skills that ride next to a post
 <img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-green"/>
 <img alt="Python 3.10+" src="https://img.shields.io/badge/python-3.10%2B-blue"/>
 <img alt="Dependencies: none" src="https://img.shields.io/badge/dependencies-none-brightgreen"/>
-<img alt="Tests" src="https://img.shields.io/badge/tests-12%20passing-brightgreen"/>
+<img alt="Tests" src="https://img.shields.io/badge/tests-17%20passing-brightgreen"/>
 </p>
 
 ---
@@ -43,7 +43,7 @@ $ python cards/weekly-digest/run_card.py execute 00540c7a4963
   -> SHARED to feed: Weekly digest (232 chars)
 ```
 
-Approvals are single-use against replay through the gate's own API: running the same execute again answers `[denied] already executed; approvals are single-use`. The limits of that guarantee in the reference implementation are stated under [Limits](#limits).
+Approvals are single-use. Execution is claimed under an exclusive lock on the store, so a repeated or concurrent execute answers `[denied] already executed; approvals are single-use`, from the same process or from another one on the same host. The limits of that guarantee in the reference implementation are stated under [Limits](#limits).
 
 ## Quick start
 
@@ -52,7 +52,7 @@ git clone https://github.com/HUIIIM/skill-card-gate
 cd skill-card-gate
 python spec/validate_card.py cards/weekly-digest/card.json   # check a card against the spec
 python cards/weekly-digest/run_card.py                       # watch a send get blocked
-python -m pytest tests/ -q                                   # 12 tests: spec + gate promises
+python -m pytest tests/ -q                                   # 17 tests: spec + gate promises
 ```
 
 No runtime dependencies. Python 3.10+, standard library only. (The test suite uses pytest — a development dependency, not needed to run the gate.)
@@ -85,7 +85,7 @@ tests/test_skill_card.py          Spec and gate promises, as executable tests
 
 - The card calls tools only through the gate. `read` and `draft` pass through. `send` is converted into a pending approval request (tool, exact arguments, and a hash of them) appended to a JSON-lines store; the card receives a receipt instead of a result.
 - A human reviews the queue on a surface the card cannot write to (this CLI run by the human, or a host UI over the same store) and appends an approval or a denial. In the reference implementation that separation is a deployment duty, not something the code itself enforces — see Limits.
-- A separate executor step runs an approved request. Before executing, the gate re-computes the argument hash and checks the tool and that hash against what was recorded at request time and what the approval event carries; a mismatch is refused and audited as `denied_tamper`. The approval is consumed by executing.
+- A separate executor step runs an approved request. Before executing, the gate re-computes the argument hash and checks the tool and that hash against what was recorded at request time and what the approval event carries; a mismatch is refused and audited as `denied_tamper`. The check and an `executing` claim happen under one exclusive store lock, so only one caller can run an approval. If the executor raises, the request is recorded as `failed` and is never retried, because the send may already have reached the other side; a new request must be approved. Pass `idempotency_kwarg` to hand the request id to the executor so a remote side can deduplicate.
 - Every step appends to an audit log. In this reference implementation the log is the same JSON-lines store, appended only through the gate; that makes it tamper-evident by convention, not tamper-proof against code running in the same process. A production host keeps the store on a surface card code cannot write to. If the store is unavailable or corrupt, sends stop: refusal is the default in every failure mode.
 
 ## Limits
@@ -93,7 +93,7 @@ tests/test_skill_card.py          Spec and gate promises, as executable tests
 - **It only governs tools routed through it.** A card that also holds a direct posting credential can walk around the gate. The checklist covers this: cards must not hold send-capable credentials at all.
 - **It is not the sandbox.** The gate governs outbound sends, not what card code may run. Hosts still sandbox execution; this spec is the missing second layer, not a replacement for the first.
 - **Approval quality is on the human.** The gate guarantees a human sees the real content and destination before anything leaves. It cannot make them read it.
-- **The reference gate is not yet a hardened security control.** Known gaps, tracked in issue #4: the request state machine does not yet reject forged lifecycle events written directly to the store (tool or argument substitution after approval *is* refused, by the check above; a writer with raw store access is otherwise inside the trust boundary, which is why the gate must run outside the card's process); the pending queue has no cap or expiry yet; CLI approver identity is recorded as given, not authenticated.
+- **The reference gate is not yet a hardened security control.** Known gaps, tracked in issue #4: a writer with raw store access can still forge an approval line for a request nobody approved (tool or argument substitution, replay after a send, and concurrent double execution *are* refused; approvals are not yet authenticated, so a writer with raw store access is inside the trust boundary, which is why the gate must run outside the card's process); the lock is a local file lock, so the store must not be shared across hosts without a database-backed store; the pending queue has no cap or expiry yet; CLI approver identity is recorded as given, not authenticated.
 
 ## Series
 
