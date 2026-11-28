@@ -117,6 +117,13 @@ def render(state: dict, now: float) -> str:
         body = escape(shown).splitlines() or [""]
         lines.append(f"  {escape(str(key))}:")
         lines.extend(f"    | {line}" for line in body)
+    if state.get("last_event") not in (None, "pending"):
+        decided = f"decision  {state['last_event']}"
+        if state.get("decided_by"):
+            decided += f" by {escape(str(state['decided_by']))}"
+        if state.get("reason"):
+            decided += f": {escape(str(state['reason']))}"
+        lines.append(decided)
     flags = request_flags(state)
     if flags:
         lines.append("WARNINGS:")

@@ -244,6 +244,8 @@ class ApprovalStore:
             elif kind in ("approved", "denied"):
                 state["decided_by"] = event.get("by")
                 state["decided_at"] = event.get("at")
+                if kind == "denied" and event.get("reason"):
+                    state["reason"] = event.get("reason")
                 if kind == "approved":
                     state["approved_tool"] = event.get("tool")
                     state["approved_args_sha256"] = event.get("args_sha256")
@@ -416,15 +418,17 @@ class SendGate:
         self._audit("approved", request_id=request_id, by=approver)
         return state
 
-    def deny(self, request_id: str, approver: str) -> dict:
+    def deny(self, request_id: str, approver: str, reason: str | None = None) -> dict:
+        """Record a final denial. ``reason`` is kept and returned to the card."""
         with self._locked():
-            return self._deny(request_id, approver)
+            return self._deny(request_id, approver, reason)
 
-    def _deny(self, request_id: str, approver: str) -> dict:
+    def _deny(self, request_id: str, approver: str, reason: str | None) -> dict:
         state = self._require_pending(request_id)
-        self.store.append(
-            {"type": "denied", "request_id": request_id, "by": approver, "at": self._clock()}
-        )
+        event = {"type": "denied", "request_id": request_id, "by": approver, "at": self._clock()}
+        if reason:
+            event["reason"] = reason
+        self.store.append(event)
         self._audit("denied", request_id=request_id, by=approver)
         return state
 
@@ -486,6 +490,9 @@ class SendGate:
                 tool,
                 f"request log is inconsistent ({state['invalid']}); it is quarantined",
             )
+        if state.get("last_event") == "denied":
+            why = f": {state['reason']}" if state.get("reason") else ""
+            return GateResult("denied", tool, f"denied by {state.get('decided_by')}{why}")
         if state.get("last_event") != "approved":
             return GateResult("denied", tool, f"request is {state.get('last_event')}, not approved")
         if self._is_expired(state):
@@ -613,6 +620,7 @@ def main(argv: list[str] | None = None) -> int:
     deny = sub.add_parser("deny", help="deny a request; a denial is final")
     deny.add_argument("request_id")
     deny.add_argument("--by", required=True, help="who is deciding (recorded in the audit log)")
+    deny.add_argument("--reason", help="why; kept with the denial and returned to the card")
     args = parser.parse_args(argv)
 
     gate = SendGate(manifest={}, executors={}, store=ApprovalStore(Path(args.store)))
@@ -637,7 +645,7 @@ def main(argv: list[str] | None = None) -> int:
             gate.approve(args.request_id, args.by, confirm=args.confirm)
             print(f"approved {args.request_id} by {args.by}")
         else:
-            gate.deny(args.request_id, args.by)
+            gate.deny(args.request_id, args.by, reason=args.reason)
             print(f"denied {args.request_id} by {args.by}")
     except (OSError, StoreCorrupt) as exc:
         print(f"refused: approval store unreadable: {exc}", file=sys.stderr)
