@@ -23,3 +23,8 @@ warn_redundant_casts = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[[tool.mypy.overrides]]
+# jsonschema is a test-only dependency that ships no type stubs.
+module = ["jsonschema", "jsonschema.*"]
+ignore_missing_imports = true
