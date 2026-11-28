@@ -172,3 +172,18 @@ def test_run_card_execute_exit_codes(tmp_path):
     assert run("execute").returncode == 2  # used to silently re-run the card
     assert run("execute", "nosuchid").returncode == 1  # used to exit 0 on denial
     assert run("bogus").returncode == 2
+
+
+def test_cli_module_runs_without_a_runtime_warning(tmp_path):
+    # `python -m gate.send_gate` used to print a RuntimeWarning on every run
+    # because the package imported the module eagerly.
+    for module in ("gate.send_gate", "gate"):
+        out = subprocess.run(
+            [sys.executable, "-W", "error", "-m", module, "--store", str(tmp_path / "s"), "list"],
+            capture_output=True,
+            text=True,
+            cwd=ROOT,
+            check=False,
+        )
+        assert out.returncode == 0, out.stderr
+        assert out.stderr == ""
