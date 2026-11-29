@@ -8,7 +8,7 @@ The `release` workflow tests the tag, publishes a source archive, `SHA256SUMS`, 
 
 ## [Unreleased]
 
-The changes below are open as stacked pull requests #5, #7, #8, #9, #10, #11, #12 and #13 (issue #4 roadmap #1 to #10).
+The changes below are open as stacked pull requests #5, #7, #8, #9, #10, #11, #12 and #13 (issue #4 roadmap #1 to #10), plus the signed-approvals pull request stacked on #13 (issue #6 P1-1 and P1-3).
 
 ### Security
 - Approvals are bound to the exact tool and arguments. The argument hash is re-checked at execution, and a swapped tool or swapped arguments are refused as `denied_tamper` (#5).
@@ -17,6 +17,7 @@ The changes below are open as stacked pull requests #5, #7, #8, #9, #10, #11, #1
 - Store lines are hash-chained. An edited, deleted or reordered line makes the store unreadable, which blocks every send (#7).
 - The gate enforces the validated `card.json`. The separate `permissions.json` is gone, and a card that opts out of human approval is refused at load (#8).
 - The validator applies the JSON Schema itself and refuses keywords it does not implement. It used to accept cards with unknown keys such as `run_without_gate` (#10).
+- Approvals are signed with a host key the card never holds, and the executor refuses unsigned ones. A keyed anchor of the chain head, kept next to the key, makes truncating the newest store lines detectable (issue #6 P1-1, P1-3).
 - The approval view escapes hidden and bidi characters and flags look-alike words. `approve` requires the request's hash. Requests expire after 24 hours, and at most 100 may wait (#11).
 
 ### Added
@@ -27,6 +28,7 @@ The changes below are open as stacked pull requests #5, #7, #8, #9, #10, #11, #1
 - Governance: CODEOWNERS, `.editorconfig`, Dependabot, gitleaks, CodeQL, dependency review, OpenSSF Scorecard, the release workflow, NOTICE, `docs/PRODUCT.md` and a Chinese README (#13).
 
 ### Changed
+- `approve` and `run_card.py execute` need `--key-file`; `python -m gate keygen` creates the key. The demo card's store is resolved next to `card.json`, not the current directory (issue #6 P2-7).
 - `run_card.py execute` exits non-zero when it does not send, and prints usage when the id is missing (#11).
 - `gate.audit_log` from `card.json` is honoured as a separate audit file next to the store (#8).
 - Old stores written before #7 have no hash chain and now read as corrupt (fail closed).

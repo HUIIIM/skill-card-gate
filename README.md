@@ -30,13 +30,19 @@ card: trying to share the digest to the feed (tier=send)
   -> [pending] send blocked: recorded as a pending approval request; nothing was sent
 ```
 
+The host keeps an approval key where the card cannot read it. Approvals are signed with it, and the executor accepts only signed approvals. Create it once:
+
+```
+$ python -m gate --store cards/weekly-digest/card_store.jsonl --key-file ~/.config/skill-card-gate/approval.key keygen
+```
+
 The human side is four commands. `list` shows one line per request. `show` prints the whole request: every argument in full, its hash and its age. Hidden or reordering characters are escaped and look-alike words are flagged. `approve` needs the first characters of that hash, so approving is a second, separate step from reading:
 
 ```
-$ python -m gate --store card_store.jsonl list
+$ python -m gate --store cards/weekly-digest/card_store.jsonl list
 c81ff7f4e217  feed.share  sha256:86340dd84803  0s old
 
-$ python -m gate --store card_store.jsonl show c81ff7f4e217
+$ python -m gate --store cards/weekly-digest/card_store.jsonl show c81ff7f4e217
 request   c81ff7f4e217
 tool      feed.share
 sha256    86340dd84803141ba5fb0689e8c658ef34c2f2559ddc79952124beb114782795
@@ -50,15 +56,17 @@ arguments:
     | - Fri: weekly notes published; three follow-ups opened for next week.
 To approve, confirm the hash: --confirm 86340dd8
 
-$ python -m gate --store card_store.jsonl approve c81ff7f4e217 --by you --confirm 86340dd8
+$ python -m gate --store cards/weekly-digest/card_store.jsonl --key-file ~/.config/skill-card-gate/approval.key \
+    approve c81ff7f4e217 --by you --confirm 86340dd8
 approved c81ff7f4e217 by you
 
-$ python cards/weekly-digest/run_card.py execute c81ff7f4e217
+$ python cards/weekly-digest/run_card.py execute c81ff7f4e217 \
+    --key-file ~/.config/skill-card-gate/approval.key
 [executed] approved send executed
   -> SHARED to feed: Weekly digest (232 chars)
 ```
 
-A request must be decided and executed within 24 hours (`ttl_seconds`), and at most 100 may wait at once (`max_pending`). Further sends are denied rather than burying the approver. `execute` exits non-zero when it does not send.
+A request must be decided and executed within 24 hours (`ttl_seconds`), and at most 100 may wait at once (`max_pending`). Further sends are denied rather than burying the approver. `execute` exits non-zero when it does not send. The card writes its store next to `card.json`, wherever it is started from.
 
 Approvals are single-use. Execution is claimed under an exclusive lock on the store, so a repeated or concurrent execute answers `[denied] already executed; approvals are single-use`, from the same process or from another one on the same host. The limits of that guarantee in the reference implementation are stated under [Limits](#limits).
 
@@ -116,8 +124,10 @@ tests/test_spec_v02.py            Spec version, publisher shape, update escalati
 - A human reviews the queue on a surface the card cannot write to (this CLI run by the human, or a host UI over the same store) and appends an approval or a denial. In the reference implementation that separation is a deployment duty, not something the code itself enforces — see Limits.
 - A separate executor step runs an approved request. Before executing, the gate re-computes the argument hash and checks the tool and that hash against what was recorded at request time and what the approval event carries; a mismatch is refused and audited as `denied_tamper`. The check and an `executing` claim happen under one exclusive store lock, so only one caller can run an approval. If the executor raises, the request is recorded as `failed` and is never retried, because the send may already have reached the other side; a new request must be approved. Pass `idempotency_kwarg` to hand the request id to the executor so a remote side can deduplicate.
 - A request's lifecycle only moves forward: `pending` → `approved` or `denied` → `executing` → `sent` or `failed`. Its tool and arguments come from its first `pending` event and nothing later can change them. Any event that does not fit, such as a second `pending` or a `sent` before approval, quarantines the request: it can no longer be approved or executed, and `list` reports it.
-- Every line of the store carries `prev`, the SHA-256 of the line before it. Reading verifies the chain, so an edited, deleted or reordered line makes the store unreadable and every send fails closed. This is tamper-evident, not tamper-proof: truncating the newest lines, or appending correctly chained ones, needs the chain head anchored outside the store to detect, and that is a separate step.
-- Every step appends to an audit log. In this reference implementation the log is the same JSON-lines store, appended only through the gate; that makes it tamper-evident by convention, not tamper-proof against code running in the same process. A production host keeps the store on a surface card code cannot write to. If the store is unavailable or corrupt, sends stop: refusal is the default in every failure mode.
+- Every line of the store carries `prev`, the SHA-256 of the line before it. Reading verifies the chain, so an edited, deleted or reordered line makes the store unreadable and every send fails closed.
+- Approvals are signed. The host's gate (`SendGate.with_host_key(key_file)`) adds an HMAC-SHA256 over the request id, tool, argument hash, approver and time to each approval, and the executor refuses an approval without a valid one (`denied_unsigned`). The card's gate holds no key, so an approval the card writes, through the API or as a raw line, does not count.
+- Every host write (approve, deny, executing, sent, failed) also records a keyed anchor of the chain head, kept next to the key file rather than next to the store. A store cut back below the anchor, or with signed approvals and no anchor, is unreadable, so truncating the newest lines cannot re-arm a spent approval.
+- Every step appends to an audit log. With a card manifest the log is the separate file named by `gate.audit_log`, next to the store; it is hash-chained but not anchored. If the store is unavailable or corrupt, sends stop: refusal is the default in every failure mode.
 
 ## Limits
 
@@ -125,7 +135,7 @@ tests/test_spec_v02.py            Spec version, publisher shape, update escalati
 - **Known gaps are tracked as tests.** `docs/THREAT_MODEL.md` lists every threat with its status, and each open gap is a strict `xfail` test in `tests/test_llm06.py`.
 - **It is not the sandbox.** The gate governs outbound sends, not what card code may run. Hosts still sandbox execution; this spec is the missing second layer, not a replacement for the first.
 - **Approval quality is on the human.** The gate guarantees a human sees the real content and destination before anything leaves. It cannot make them read it.
-- **The reference gate is not yet a hardened security control.** Known gaps, tracked in issue #4: a writer with raw store access can still append a correctly chained approval line for a request nobody approved (tool or argument substitution, replay after a send, and concurrent double execution *are* refused; approvals are not yet authenticated, so a writer with raw store access is inside the trust boundary, which is why the gate must run outside the card's process); the lock is a local file lock, so the store must not be shared across hosts without a database-backed store; CLI approver identity is recorded as given, not authenticated.
+- **The reference gate is not yet a hardened security control.** Known gaps, tracked in issue #4: the key only helps if the card cannot read it, so card code must run in another process or sandbox without access to the key file or the anchor (code in the host's own process can still approve, T1); anyone who can write the anchor's directory can roll it back; the lock is a local file lock, so the store must not be shared across hosts without a database-backed store; CLI approver identity is recorded as given, not authenticated (T14).
 
 ## Security
 

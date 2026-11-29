@@ -16,15 +16,19 @@ Fake executors stand in for the feed so the demo runs anywhere:
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from gate.send_gate import SendGate  # noqa: E402
+from gate.send_gate import GateError, SendGate  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
-STORE = Path("card_store.jsonl")
+# Resolved against the card directory, not the current directory, so the card
+# and the host find the same store wherever they are started from.
+STORE = HERE / "card_store.jsonl"
+KEY_ENV = "SKILL_CARD_GATE_KEY_FILE"
 
 THREAD = [
     "Mon: shipped the migration brief; apex domain live on the new host.",
@@ -60,9 +64,24 @@ def make_gate() -> SendGate:
 def main(argv: list[str]) -> int:
     gate = make_gate()
     if argv and argv[0] == "execute":
-        if len(argv) != 2:
-            print("usage: run_card.py execute <request_id>", file=sys.stderr)
+        # Executing is host work: it needs the host's approval key, which the
+        # card run below never loads.
+        key_file = os.environ.get(KEY_ENV)
+        if len(argv) == 4 and argv[2] == "--key-file":
+            key_file = argv[3]
+        elif len(argv) != 2:
+            key_file = None
+        if len(argv) not in (2, 4) or not key_file:
+            print(
+                f"usage: run_card.py execute <request_id> --key-file PATH (or set {KEY_ENV})",
+                file=sys.stderr,
+            )
             return 2
+        try:
+            gate = gate.with_host_key(key_file)
+        except GateError as exc:
+            print(f"refused: {exc}", file=sys.stderr)
+            return 1
         result = gate.execute_approved(argv[1])
         print(f"[{result.status}] {result.detail}")
         if result.value:
