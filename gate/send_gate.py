@@ -446,7 +446,7 @@ class SendGate:
             "args_sha256": state.get("args_sha256"),
         }
         if self.approval_key is not None:
-            event["sig"] = self._sign_approval(event)
+            event["sig"] = self._sign_approval(event, self._epoch())
         self.store.append(event)
         self._anchor_head()
         self._audit("approved", request_id=request_id, by=approver)
@@ -575,7 +575,8 @@ class SendGate:
                     "at": state.get("decided_at"),
                     "tool": approved_tool,
                     "args_sha256": approved_hash,
-                }
+                },
+                self._epoch(),
             )
             if not isinstance(sig, str) or not hmac.compare_digest(sig, expected):
                 self._audit("denied_unsigned", tool=tool, request_id=request_id)
@@ -606,19 +607,61 @@ class SendGate:
         message = json.dumps(bound, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
         return hmac.new(self.approval_key, message.encode("utf-8"), hashlib.sha256).hexdigest()
 
-    def _sign_approval(self, event: dict) -> str:
+    def _sign_approval(self, event: dict, epoch: str) -> str:
+        """Sign an approval for this store and this store generation.
+
+        ``epoch`` is the random value held in the store's anchor. A store
+        rotated in place (archived, anchor removed, a new store at the same
+        path) gets a new epoch, so approvals from an earlier generation no
+        longer verify.
+        """
         fields = ("type", "request_id", "by", "at", "tool", "args_sha256")
-        return self._mac({"approval": {name: event.get(name) for name in fields}})
+        return self._mac({"approval": {name: event.get(name) for name in fields}, "epoch": epoch})
+
+    def _read_anchor(self) -> dict | None:
+        assert self.anchor_path is not None
+        if not self.anchor_path.exists():
+            return None
+        try:
+            anchor = json.loads(self.anchor_path.read_text(encoding="utf-8"))
+            return {
+                "count": int(anchor["count"]),
+                "head": str(anchor["head"]),
+                "epoch": str(anchor["epoch"]),
+                "mac": str(anchor["mac"]),
+            }
+        except Exception as exc:
+            raise StoreCorrupt(f"the anchor is unreadable: {exc}") from exc
+
+    def _epoch(self) -> str:
+        """This store generation's epoch, starting one if it has no anchor yet.
+
+        Call under the lock, after _check_anchor.
+        """
+        anchor = self._read_anchor()
+        if anchor is not None:
+            return anchor["epoch"]
+        self._anchor_head(epoch=secrets.token_hex(16))
+        anchor = self._read_anchor()
+        assert anchor is not None
+        return anchor["epoch"]
 
     def _store_has_signed_approvals(self) -> bool:
         return any(e["type"] == "approved" and "sig" in e for e in self.store.events())
 
-    def _anchor_head(self) -> None:
+    def _anchor_head(self, epoch: str | None = None) -> None:
         """Record the chain head, keyed, after a host write. Call under the lock."""
         if self.approval_key is None or self.anchor_path is None:
             return
+        if epoch is None:
+            current = self._read_anchor()
+            epoch = current["epoch"] if current is not None else secrets.token_hex(16)
         lines = self.store._lines()
-        body = {"count": len(lines), "head": _line_hash(lines[-1]) if lines else GENESIS}
+        body = {
+            "count": len(lines),
+            "head": _line_hash(lines[-1]) if lines else GENESIS,
+            "epoch": epoch,
+        }
         anchor = {**body, "mac": self._mac({"anchor": body})}
         tmp = self.anchor_path.with_name(self.anchor_path.name + ".tmp")
         tmp.write_text(json.dumps(anchor, sort_keys=True), encoding="utf-8")
@@ -633,17 +676,14 @@ class SendGate:
         if self.approval_key is None or self.anchor_path is None:
             return
         lines = self.store._lines()
-        if not self.anchor_path.exists():
+        anchor = self._read_anchor()
+        if anchor is None:
             if self._store_has_signed_approvals():
                 raise StoreCorrupt("the store has signed approvals but its anchor is missing")
             return
-        try:
-            anchor = json.loads(self.anchor_path.read_text(encoding="utf-8"))
-            count, head = int(anchor["count"]), str(anchor["head"])
-            mac = str(anchor["mac"])
-        except Exception as exc:
-            raise StoreCorrupt(f"the anchor is unreadable: {exc}") from exc
-        if not hmac.compare_digest(mac, self._mac({"anchor": {"count": count, "head": head}})):
+        count, head = anchor["count"], anchor["head"]
+        body = {"count": count, "head": head, "epoch": anchor["epoch"]}
+        if not hmac.compare_digest(anchor["mac"], self._mac({"anchor": body})):
             raise StoreCorrupt("the anchor is not signed with the host's approval key")
         if count < 0 or len(lines) < count:
             raise StoreCorrupt(

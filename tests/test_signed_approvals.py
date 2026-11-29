@@ -230,3 +230,36 @@ def test_a_keyless_executor_refuses_a_signed_store(world):
     assert result.status == "denied" and "host key" in result.detail
     assert card.execute_approved(first).status == "denied"
     assert sent == []
+
+
+def test_an_approval_does_not_replay_into_a_rotated_store(tmp_path):
+    # Review of 7df5825, N6: the store is rotated in place (archived, its
+    # anchor removed, a new store at the same path). An approval copied from
+    # the old generation must not verify in the new one.
+    import shutil
+
+    sent = []
+    key = generate_host_key(tmp_path / "host" / "approval.key")
+    store = tmp_path / "s" / "store.jsonl"
+
+    def gates():
+        card = SendGate.from_files(CARD, _executors(sent), store)
+        return card, SendGate.from_files(CARD, _executors(sent), store).with_host_key(key)
+
+    card, host = gates()
+    rid = card.call("feed.share", text="pay 100").request_id
+    host.approve(rid, "human")
+    assert host.execute_approved(rid).status == "executed"
+    old = [json.loads(line) for line in store.read_text(encoding="utf-8").splitlines()]
+    shutil.move(store, store.with_name("store.old.jsonl"))
+    assert host.anchor_path is not None
+    host.anchor_path.unlink()
+    card, host = gates()
+    host.deny(card.call("feed.share", text="x").request_id, "human")
+    for event in old:
+        if event.get("request_id") == rid and event["type"] in ("pending", "approved"):
+            event.pop("prev")
+            card.store.append(event)
+    result = host.execute_approved(rid)
+    assert result.status == "denied" and "not signed" in result.detail
+    assert sent == ["pay 100"]
