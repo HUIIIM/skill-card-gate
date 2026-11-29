@@ -130,7 +130,8 @@ def test_deleting_the_anchor_does_not_reopen_a_spent_request(world):
     lines = store.read_text(encoding="utf-8").splitlines(keepends=True)
     approved_at = max(i for i, line in enumerate(lines) if '"approved"' in line)
     store.write_text("".join(lines[: approved_at + 1]), encoding="utf-8")
-    key.with_name(store.name + ".anchor").unlink()
+    assert host.anchor_path is not None
+    host.anchor_path.unlink()
     result = host.execute_approved(rid)
     assert result.status == "denied" and "anchor is missing" in result.detail
     assert sent == ["once"]
@@ -154,7 +155,7 @@ def test_an_anchor_signed_with_another_key_is_refused(world, tmp_path):
     other = SendGate.from_files(CARD, {}, store).with_host_key(
         generate_host_key(tmp_path / "other" / "approval.key")
     )
-    other.anchor_path = key.with_name(store.name + ".anchor")
+    other.anchor_path = host.anchor_path
     other._anchor_head()  # rewrites the anchor under the wrong key
     assert host.execute_approved(rid).status == "denied"
 
@@ -169,3 +170,63 @@ def test_host_key_must_not_be_readable_by_others(tmp_path):
             load_host_key(key)
     with pytest.raises(FileExistsError):
         generate_host_key(key)
+
+
+def _executors(sent):
+    return {"feed.share": lambda **kw: sent.append(kw["text"]) or "SHARED"}
+
+
+def test_an_approval_does_not_replay_into_another_store(tmp_path):
+    # Review of 11285fd, N1: one host key, two stores. Copy store A's pending
+    # and signed approval into store B, re-chained, and execute in B.
+    sent = []
+    key = generate_host_key(tmp_path / "host" / "approval.key")
+    a, b = tmp_path / "a" / "a.jsonl", tmp_path / "b" / "b.jsonl"
+    host_a = SendGate.from_files(CARD, _executors(sent), a).with_host_key(key)
+    host_b = SendGate.from_files(CARD, _executors(sent), b).with_host_key(key)
+    card_a = SendGate.from_files(CARD, _executors(sent), a)
+    card_b = SendGate.from_files(CARD, _executors(sent), b)
+    rid = card_a.call("feed.share", text="pay 100").request_id
+    host_a.approve(rid, "human")
+    assert host_a.execute_approved(rid).status == "executed"
+    earlier = card_b.call("feed.share", text="x").request_id
+    host_b.deny(earlier, "human")  # B has an anchor of its own
+    for line in a.read_text(encoding="utf-8").splitlines():
+        event = json.loads(line)
+        if event.get("request_id") == rid and event["type"] in ("pending", "approved"):
+            event.pop("prev")
+            card_b.store.append(event)
+    result = host_b.execute_approved(rid)
+    assert result.status == "denied" and "not signed" in result.detail
+    assert sent == ["pay 100"]
+
+
+def test_stores_with_the_same_file_name_keep_separate_anchors(tmp_path):
+    sent = []
+    key = generate_host_key(tmp_path / "host" / "approval.key")
+    gates = []
+    for name in ("one", "two"):
+        store = tmp_path / name / "card_store.jsonl"
+        card = SendGate.from_files(CARD, _executors(sent), store)
+        host = SendGate.from_files(CARD, _executors(sent), store).with_host_key(key)
+        gates.append((card, host))
+    assert gates[0][1].anchor_path != gates[1][1].anchor_path
+    for card, host in gates:
+        rid = card.call("feed.share", text=str(card.store.path)).request_id
+        host.approve(rid, "human")
+        assert host.execute_approved(rid).status == "executed"
+    assert len(sent) == 2
+
+
+def test_a_keyless_executor_refuses_a_signed_store(world):
+    # Review of 11285fd, N2: once the host signs approvals in a store, a gate
+    # without the key must not execute from it, whatever the approval says.
+    card, host, sent, _, _ = world
+    first = card.call("feed.share", text="signed").request_id
+    host.approve(first, "human")
+    rid = card.call("feed.share", text="self-approved").request_id
+    card.approve(rid, "card")
+    result = card.execute_approved(rid)
+    assert result.status == "denied" and "host key" in result.detail
+    assert card.execute_approved(first).status == "denied"
+    assert sent == []

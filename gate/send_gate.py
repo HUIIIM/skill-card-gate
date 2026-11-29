@@ -343,10 +343,12 @@ class SendGate:
         not be able to roll the anchor back.
         """
         key_file = Path(key_file)
+        store_id = _store_id(self.store.path)
         return dataclasses.replace(
             self,
             approval_key=load_host_key(key_file),
-            anchor_path=key_file.with_name(self.store.path.name + ".anchor"),
+            # One anchor per store, even when stores share a file name.
+            anchor_path=key_file.with_name(f"{self.store.path.name}.{store_id[:16]}.anchor"),
         )
 
     # -- agent side -------------------------------------------------------
@@ -554,6 +556,15 @@ class SendGate:
                 "request mismatch: the tool or arguments to execute do not match "
                 "the tool and arguments recorded when the request was approved",
             )
+        if self.approval_key is None and self._store_has_signed_approvals():
+            # A store the host signs must not be executed by a gate without
+            # the key: that gate cannot tell a signed approval from a forged one.
+            self._audit("denied_unsigned", tool=tool, request_id=request_id)
+            return GateResult(
+                "denied",
+                tool,
+                "this store uses signed approvals; execute with the host key (with_host_key)",
+            )
         if self.approval_key is not None:
             sig = state.get("approved_sig")
             expected = self._sign_approval(
@@ -585,13 +596,22 @@ class SendGate:
     # -- host key: signed approvals and the chain-head anchor --------------
 
     def _mac(self, payload: dict) -> str:
+        """HMAC over the payload and this store's identity.
+
+        Binding the store means an approval or anchor made for one store
+        does not verify in another, even under the same host key.
+        """
         assert self.approval_key is not None
-        message = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+        bound = {"store": _store_id(self.store.path), **payload}
+        message = json.dumps(bound, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
         return hmac.new(self.approval_key, message.encode("utf-8"), hashlib.sha256).hexdigest()
 
     def _sign_approval(self, event: dict) -> str:
         fields = ("type", "request_id", "by", "at", "tool", "args_sha256")
         return self._mac({"approval": {name: event.get(name) for name in fields}})
+
+    def _store_has_signed_approvals(self) -> bool:
+        return any(e["type"] == "approved" and "sig" in e for e in self.store.events())
 
     def _anchor_head(self) -> None:
         """Record the chain head, keyed, after a host write. Call under the lock."""
@@ -614,7 +634,7 @@ class SendGate:
             return
         lines = self.store._lines()
         if not self.anchor_path.exists():
-            if any(e["type"] == "approved" and "sig" in e for e in self.store.events()):
+            if self._store_has_signed_approvals():
                 raise StoreCorrupt("the store has signed approvals but its anchor is missing")
             return
         try:
@@ -706,6 +726,14 @@ class SendGate:
             sink.append({"type": f"audit:{type_}", "at": self._clock(), **fields})
         except Exception:
             pass  # audit failure must never turn a refusal into an execution
+
+
+def _store_id(path: Path) -> str:
+    """The identity a host signature is bound to: the store's resolved path.
+
+    Moving a store invalidates its approvals and anchor, which fails closed.
+    """
+    return hashlib.sha256(str(Path(path).resolve()).encode("utf-8")).hexdigest()
 
 
 def generate_host_key(path: str | Path) -> Path:
