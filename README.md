@@ -129,6 +129,17 @@ tests/test_spec_v02.py            Spec version, publisher shape, update escalati
 - Every host write (approve, deny, executing, sent, failed) also records a keyed anchor of the chain head, kept next to the key file rather than next to the store. A store cut back below the anchor, or with signed approvals and no anchor, is unreadable, so truncating the newest lines cannot re-arm a spent approval.
 - Every step appends to an audit log. With a card manifest the log is the separate file named by `gate.audit_log`, next to the store; it is hash-chained but not anchored. If the store is unavailable or corrupt, sends stop: refusal is the default in every failure mode.
 
+## Rotating the store
+
+To start a fresh store at the same path (for example after an incident, or to cap its size), do these four steps with the card stopped and nothing executing:
+
+1. **Archive the old file.** Move the store (and, if you keep it, its audit file) out of the way, for example `card_store.jsonl` → `card_store.2026-12.jsonl`. Do not edit it in place: an edited store is unreadable.
+2. **Delete the matching anchor.** It sits next to the key file and is named `<store file name>.<16 hex characters>.anchor`; the hex part is derived from the store's resolved path, so each store has its own. Delete only that one. If you delete the anchor but keep a store that holds signed approvals, the gate refuses that store ("anchor is missing").
+3. **Let the host decide once.** Nothing else is needed: the first host decision (approve or deny) on the new, empty store writes a new anchor and starts a new epoch.
+4. **Old approvals stop working.** Every approval is signed over the store's identity and its epoch, so an approval copied from the old generation into the new store is refused as `denied_unsigned`, even under the same key at the same path. Requests still pending in the old store have to be made again.
+
+This is tested by `tests/test_signed_approvals.py::test_an_approval_does_not_replay_into_a_rotated_store`. Anchors written before `7df5825` (named `<store file name>.anchor`, with no store identity or epoch) are not used by this version: a store holding signed approvals from then reads as "anchor is missing" and every send stops, fail closed. Rebuild with these steps (see the breaking-change entry in [CHANGELOG.md](CHANGELOG.md)).
+
 ## Limits
 
 - **It only governs tools routed through it.** A card that also holds a direct posting credential can walk around the gate. The checklist covers this: cards must not hold send-capable credentials at all.
