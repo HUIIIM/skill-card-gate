@@ -42,6 +42,7 @@ def _gate(tmp_path):
             "feed.share": lambda **kw: "SHARED",
         },
         tmp_path / "store.jsonl",
+        allow_unsigned=True,  # unsigned on purpose: these tests predate host keys
     )
 
 
@@ -90,6 +91,7 @@ def _recording_gate(tmp_path):
             "feed.share": share,
         },
         tmp_path / "store.jsonl",
+        allow_unsigned=True,  # unsigned on purpose: these tests predate host keys
     )
     return gate, calls
 
@@ -175,6 +177,7 @@ def _two_send_gate(tmp_path):
             "feed.dm_everyone": lambda **kw: calls.append(("feed.dm_everyone", kw)) or "DM",
         },
         tmp_path / "store.jsonl",
+        allow_unsigned=True,  # unsigned on purpose: these tests predate host keys
     )
     return gate, calls
 
@@ -261,6 +264,7 @@ def _slow_gate(tmp_path, delay=0.2, fail_first=False):
             "feed.share": share,
         },
         tmp_path / "store.jsonl",
+        allow_unsigned=True,  # unsigned on purpose: these tests predate host keys
     )
     return gate, sent, state
 
@@ -297,7 +301,7 @@ def test_concurrent_execute_across_processes_sends_exactly_once(tmp_path):
         "m = Path(sys.argv[3]);"
         "share = lambda **kw: (time.sleep(0.2), m.open('a').write('x'))[1];"
         "g = SendGate.from_files(Path(sys.argv[1]) / 'cards/weekly-digest/card.json',"
-        " {'feed.share': share}, Path(sys.argv[2]));"
+        " {'feed.share': share}, Path(sys.argv[2]), allow_unsigned=True);"
         "print(g.execute_approved(sys.argv[4]).status)"
     )
     procs = [
@@ -344,6 +348,7 @@ def test_idempotency_key_is_passed_when_configured(tmp_path):
         ROOT / "cards/weekly-digest/card.json",
         {"feed.share": lambda **kw: seen.append(kw) or "ok"},
         tmp_path / "store.jsonl",
+        allow_unsigned=True,  # unsigned on purpose: these tests predate host keys
     )
     gate.idempotency_kwarg = "idempotency_key"
     rid = gate.call("feed.share", text="x").request_id

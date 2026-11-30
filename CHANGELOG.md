@@ -28,6 +28,7 @@ The changes below are open as stacked pull requests #5, #7, #8, #9, #10, #11, #1
 - Governance: CODEOWNERS, `.editorconfig`, Dependabot, gitleaks, CodeQL, dependency review, OpenSSF Scorecard, the release workflow, NOTICE, `docs/PRODUCT.md` and a Chinese README (#13).
 
 ### Changed
+- **Breaking:** a `SendGate` built without a host key is fail-closed. It still takes the card's calls and lets a human list, show and deny, but `approve` raises `GateError` and `execute_approved` is denied. Pass `allow_unsigned=True` to `SendGate` or `SendGate.from_files` to run unsigned on purpose (tests, single-process demos) (issue #6 N2).
 - `approve` and `run_card.py execute` need `--key-file`; `python -m gate keygen` creates the key. The demo card's store is resolved next to `card.json`, not the current directory (issue #6 P2-7).
 - `run_card.py execute` exits non-zero when it does not send, and prints usage when the id is missing (#11).
 - `gate.audit_log` from `card.json` is honoured as a separate audit file next to the store (#8).

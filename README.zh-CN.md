@@ -39,7 +39,7 @@ python cards/weekly-digest/run_card.py execute <id> --key-file <主机密钥>   
 
 - **同进程绕过**：卡片和闸门在同一进程里时，卡片能绕过闸门。宿主必须把卡片放进独立的进程或沙箱，只交给它 `card_capability()`。
 - **read 不审批**：read 级工具不经审批就执行，所以凡是会对外传数据的工具都要定为 send。
-- **批准未签名**：有存储写权限的人能追加伪造的批准，因此存储只能由宿主代码写入。
+- **无密钥即关闭**：没有主机密钥的闸门默认只能收请求、list、show、deny，不能批准也不能执行。要无签名运行，必须显式传 `allow_unsigned=True`；这时有存储写权限的人能追加伪造的批准，只适合测试和单进程演示。
 - **截尾**：截掉最新几行要靠外部锚点才能发现。
 
 完整说明见英文 [README.md](README.md)。产品一页纸见 [docs/PRODUCT.md](docs/PRODUCT.md)。
