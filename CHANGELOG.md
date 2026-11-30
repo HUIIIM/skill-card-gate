@@ -34,6 +34,9 @@ The changes below are open as stacked pull requests #5, #7, #8, #9, #10, #11, #1
 - `gate.audit_log` from `card.json` is honoured as a separate audit file next to the store (#8).
 - Old stores written before #7 have no hash chain and now read as corrupt (fail closed).
 
+### Fixed
+- Release notes: the tag's section stops at the CHANGELOG's link-reference footer, and the notes are built right after the tests, before the archive, SBOM and attestation (#13 follow-up A and B).
+
 ## Initial publication (untagged) - 2026-11-06
 
 ### Added
