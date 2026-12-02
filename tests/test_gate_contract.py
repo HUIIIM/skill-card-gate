@@ -34,6 +34,7 @@ def gate(tmp_path, sent_box):
             "feed.share": lambda **kw: sent_box.append(kw) or "SHARED",
         },
         tmp_path / "store.jsonl",
+        allow_unsigned=True,  # unsigned on purpose: the contract predates host keys
     )
 
 

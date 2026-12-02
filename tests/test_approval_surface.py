@@ -32,7 +32,10 @@ def setup(tmp_path):
     sent = []
     clock = Clock()
     gate = SendGate.from_files(
-        CARD, {"feed.share": lambda **kw: sent.append(kw) or "ok"}, tmp_path / "store.jsonl"
+        CARD,
+        {"feed.share": lambda **kw: sent.append(kw) or "ok"},
+        tmp_path / "store.jsonl",
+        allow_unsigned=True,  # unsigned on purpose: these tests exercise the approval surface
     )
     gate._clock = clock
     return gate, sent, clock, tmp_path / "store.jsonl"

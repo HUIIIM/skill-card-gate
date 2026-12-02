@@ -290,6 +290,12 @@ class SendGate:
     # the chain head at anchor_path. The card's gate must never hold it.
     approval_key: bytes | None = field(default=None, repr=False)
     anchor_path: Path | None = None
+    # Without a host key a gate is fail-closed: it can take requests, list,
+    # show and deny, but it refuses to approve or execute. Set this only to
+    # run deliberately unauthenticated (tests, single-process demos): it lets
+    # a keyless gate approve and execute unsigned approvals, except on a
+    # store the host has already signed.
+    allow_unsigned: bool = False
 
     # -- construction -----------------------------------------------------
 
@@ -300,6 +306,8 @@ class SendGate:
         executors: dict[str, Callable[..., Any]],
         store_path: str | Path,
         audit_path: str | Path | None = None,
+        *,
+        allow_unsigned: bool = False,
     ) -> SendGate:
         """Build a gate from a card manifest (``card.json``).
 
@@ -333,7 +341,13 @@ class SendGate:
                 audit_path = Path(store_path).parent / gate_section["audit_log"]
         store = ApprovalStore(Path(store_path))
         audit = ApprovalStore(Path(audit_path)) if audit_path else store
-        return cls(manifest=manifest, executors=executors, store=store, audit=audit)
+        return cls(
+            manifest=manifest,
+            executors=executors,
+            store=store,
+            audit=audit,
+            allow_unsigned=allow_unsigned,
+        )
 
     def with_host_key(self, key_file: str | Path) -> SendGate:
         """Return this gate holding the host's approval key.
@@ -424,6 +438,12 @@ class SendGate:
             return self._approve(request_id, approver, confirm)
 
     def _approve(self, request_id: str, approver: str, confirm: str | None) -> dict:
+        if self.approval_key is None and not self.allow_unsigned:
+            raise GateError(
+                "this gate holds no approval key, so it cannot approve; approve on the "
+                "host's surface (with_host_key), or pass allow_unsigned=True to approve "
+                "without a signature"
+            )
         state = self._require_pending(request_id)
         if confirm is not None:
             sha = state.get("args_sha256") or ""
@@ -529,6 +549,15 @@ class SendGate:
         if state.get("last_event") == "denied":
             why = f": {state['reason']}" if state.get("reason") else ""
             return GateResult("denied", tool, f"denied by {state.get('decided_by')}{why}")
+        if self.approval_key is None and not self.allow_unsigned:
+            self._audit("denied_unsigned", tool=tool, request_id=request_id)
+            return GateResult(
+                "denied",
+                tool,
+                "this gate holds no approval key, so it executes nothing; execute with "
+                "the host key (with_host_key), or pass allow_unsigned=True to run "
+                "unsigned approvals",
+            )
         if state.get("last_event") != "approved":
             return GateResult("denied", tool, f"request is {state.get('last_event')}, not approved")
         if self._is_expired(state):

@@ -29,6 +29,10 @@ jobs:
         run: |
           python -m pip install --require-hashes --no-deps -r requirements-dev.txt
           ruff check . && ruff format --check . && mypy && python -m pytest -q
+      # Before the archive, SBOM and attestation, so a tag with no CHANGELOG
+      # section fails before anything is built or attested.
+      - name: Release notes from CHANGELOG.md
+        run: python .github/release_notes.py "${GITHUB_REF_NAME}" > notes.md
       - name: Source archive
         run: |
           git archive --format=tar.gz --prefix="skill-card-gate-${GITHUB_REF_NAME}/" \
@@ -45,8 +49,6 @@ jobs:
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
         with:
           subject-path: skill-card-gate-${{ github.ref_name }}.tar.gz
-      - name: Release notes from CHANGELOG.md
-        run: python .github/release_notes.py "${GITHUB_REF_NAME}" > notes.md
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}

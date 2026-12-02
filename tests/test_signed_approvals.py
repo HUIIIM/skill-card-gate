@@ -51,12 +51,17 @@ def test_signed_approval_executes_once(world):
     assert sent == ["digest"]
 
 
-def test_card_cannot_approve_its_own_request(world):
+def test_card_cannot_approve_its_own_request(world, tmp_path):
     # #6 R1: the card calls approve on the gate it holds. That gate has no
-    # key, so the approval it writes is unsigned and the host refuses it.
-    card, host, sent, _, _ = world
+    # key, so it refuses to approve (fail-closed by default, ruling N2). Even
+    # a gate opened with allow_unsigned=True only writes an unsigned approval,
+    # and the host refuses it.
+    card, host, sent, store, _ = world
     rid = card.call("feed.share", text="self-approved").request_id
-    card.approve(rid, "a-human")
+    with pytest.raises(GateError, match="no approval key"):
+        card.approve(rid, "a-human")
+    unsigned = SendGate.from_files(CARD, {}, store, allow_unsigned=True)
+    unsigned.approve(rid, "a-human")
     result = host.execute_approved(rid)
     assert result.status == "denied" and "not signed" in result.detail
     assert sent == []
@@ -221,14 +226,16 @@ def test_stores_with_the_same_file_name_keep_separate_anchors(tmp_path):
 def test_a_keyless_executor_refuses_a_signed_store(world):
     # Review of 11285fd, N2: once the host signs approvals in a store, a gate
     # without the key must not execute from it, whatever the approval says.
-    card, host, sent, _, _ = world
+    # The guard holds even for a gate opened with allow_unsigned=True.
+    card, host, sent, store, _ = world
     first = card.call("feed.share", text="signed").request_id
     host.approve(first, "human")
     rid = card.call("feed.share", text="self-approved").request_id
-    card.approve(rid, "card")
-    result = card.execute_approved(rid)
+    unsigned = SendGate.from_files(CARD, _executors(sent), store, allow_unsigned=True)
+    unsigned.approve(rid, "card")
+    result = unsigned.execute_approved(rid)
     assert result.status == "denied" and "host key" in result.detail
-    assert card.execute_approved(first).status == "denied"
+    assert unsigned.execute_approved(first).status == "denied"
     assert sent == []
 
 
@@ -263,3 +270,27 @@ def test_an_approval_does_not_replay_into_a_rotated_store(tmp_path):
     result = host.execute_approved(rid)
     assert result.status == "denied" and "not signed" in result.detail
     assert sent == ["pay 100"]
+
+
+def test_a_keyless_gate_is_fail_closed_by_default(tmp_path):
+    # Ruling N2 (2026-11-29): a gate built without a host key keeps only the
+    # card's call() and the human's list/show/deny. It refuses to approve and
+    # to execute unless allow_unsigned=True is passed explicitly.
+    sent = []
+    store = tmp_path / "store.jsonl"
+    keyless = SendGate.from_files(CARD, _executors(sent), store)
+    rid = keyless.call("feed.share", text="x").request_id
+    assert [s["request_id"] for s in keyless.pending()] == [rid]
+    with pytest.raises(GateError, match="no approval key"):
+        keyless.approve(rid, "human")
+    result = keyless.execute_approved(rid)
+    assert result.status == "denied" and "allow_unsigned=True" in result.detail
+    keyless.deny(rid, "human", reason="not today")
+    assert keyless.store.request_state(rid)["last_event"] == "denied"
+    opted_in = SendGate.from_files(
+        CARD, _executors(sent), tmp_path / "b.jsonl", allow_unsigned=True
+    )
+    other = opted_in.call("feed.share", text="y").request_id
+    opted_in.approve(other, "human")
+    assert opted_in.execute_approved(other).status == "executed"
+    assert sent == ["y"]
