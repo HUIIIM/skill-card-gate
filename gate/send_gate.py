@@ -27,6 +27,11 @@ Fail-closed rules, everywhere:
 - An executor that raises leaves the request failed, not approved: the
   send may have reached the other side, so it is never retried.
 - A denial is final for that request.
+- A request's lifecycle only moves forward. Its tool and arguments come
+  from its first pending event; an event that breaks the lifecycle
+  quarantines the request.
+- Every store line is hash-chained to the one before it; a broken chain
+  makes the store unreadable, which blocks every send.
 
 Every decision is appended to an audit log (JSON lines) that the gate
 never rewrites: executed, blocked_pending, approved, denied, sent,
@@ -93,73 +98,161 @@ class GateResult:
     value: Any = None
 
 
+GENESIS = "0" * 64
+
+# Allowed lifecycle transitions. Anything else quarantines the request.
+TRANSITIONS: dict[str | None, tuple[str, ...]] = {
+    None: ("pending",),
+    "pending": ("approved", "denied"),
+    "approved": ("executing",),
+    "executing": ("sent", "failed"),
+}
+
+
+class StoreCorrupt(ValueError):
+    """The store cannot be trusted: a line is unreadable or the chain is broken."""
+
+
+def _line_hash(line: str) -> str:
+    return hashlib.sha256(line.encode("utf-8")).hexdigest()
+
+
 @dataclass
 class ApprovalStore:
-    """Append-only JSON-lines store for approval requests and decisions."""
+    """Append-only, hash-chained JSON-lines store for requests and decisions.
+
+    Every line carries ``prev``: the SHA-256 of the line before it (or of
+    nothing, for the first line). Reading verifies the whole chain, so a
+    line that was edited, removed or reordered makes the store unreadable,
+    and every send then fails closed. The chain is tamper-evident, not
+    tamper-proof: a writer with raw access can append correctly chained
+    lines. Anchoring the chain head outside the store is a separate step.
+    """
 
     path: Path
-    _thread_lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
+    _rlock: threading.RLock = field(default_factory=threading.RLock, repr=False, compare=False)
+    _depth: int = field(default=0, repr=False, compare=False)
+    _lock_fh: Any = field(default=None, repr=False, compare=False)
 
     @contextmanager
     def exclusive(self) -> Iterator[None]:
         """Hold an exclusive lock on the store across processes and threads.
 
         The lock lives in a sibling ``<store>.lock`` file. ``fcntl.flock``
-        locks are per open file, so separate threads and separate processes
-        that open the lock file each block until the holder releases it.
+        locks are per open file, so separate processes that open the lock
+        file each block until the holder releases it. Within a process a
+        re-entrant lock serialises threads, so code already holding the
+        lock can append without deadlocking.
         """
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        lock_path = self.path.with_name(self.path.name + ".lock")
-        with self._thread_lock, open(lock_path, "a+b") as fh:
-            if fcntl is not None:
-                fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-            elif msvcrt is not None:  # pragma: no cover - Windows
-                fh.seek(0)
-                msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
+        with self._rlock:
+            if self._depth == 0:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                lock_path = self.path.with_name(self.path.name + ".lock")
+                fh = open(lock_path, "a+b")  # closed when the outermost holder exits
+                try:
+                    if fcntl is not None:
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+                    elif msvcrt is not None:  # pragma: no cover - Windows
+                        fh.seek(0)
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
+                except BaseException:
+                    fh.close()
+                    raise
+                self._lock_fh = fh
+            self._depth += 1
             try:
                 yield
             finally:
-                if fcntl is not None:
-                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-                elif msvcrt is not None:  # pragma: no cover - Windows
-                    fh.seek(0)
-                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                self._depth -= 1
+                if self._depth == 0:
+                    fh = self._lock_fh
+                    self._lock_fh = None
+                    try:
+                        if fcntl is not None:
+                            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                        elif msvcrt is not None:  # pragma: no cover - Windows
+                            fh.seek(0)
+                            msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                    finally:
+                        fh.close()
 
     def append(self, event: dict) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        with self.path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(event, ensure_ascii=False, sort_keys=True) + "\n")
+        with self.exclusive():
+            lines = self._lines()
+            prev = _line_hash(lines[-1]) if lines else GENESIS
+            line = json.dumps({**event, "prev": prev}, ensure_ascii=False, sort_keys=True)
+            with self.path.open("a", encoding="utf-8") as fh:
+                fh.write(line + "\n")
 
-    def events(self) -> list[dict]:
+    def _lines(self) -> list[str]:
         if not self.path.exists():
             return []
-        events = []
         with self.path.open(encoding="utf-8") as fh:
-            for line in fh:
-                line = line.strip()
-                if line:
-                    events.append(json.loads(line))
+            return [line.strip() for line in fh if line.strip()]
+
+    def events(self) -> list[dict]:
+        """Read every event, verifying the hash chain. Raises StoreCorrupt."""
+        events = []
+        expected = GENESIS
+        for number, line in enumerate(self._lines(), start=1):
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError as exc:
+                raise StoreCorrupt(f"line {number} is not JSON: {exc.msg}") from exc
+            if not isinstance(event, dict) or not isinstance(event.get("type"), str):
+                raise StoreCorrupt(f"line {number} is not an event object")
+            if event.get("prev") != expected:
+                raise StoreCorrupt(f"line {number} breaks the hash chain")
+            expected = _line_hash(line)
+            events.append(event)
         return events
 
-    def request_state(self, request_id: str) -> dict | None:
-        """Fold the event log into the current state of one request.
+    def states(self) -> dict[str, dict]:
+        """Fold the log into the state of every request, in one pass.
 
-        Only lifecycle events (pending/approved/denied/executing/sent/
-        failed) move a
-        request's state. Audit events share the log but are observations
-        about the request, never transitions of it, so they are skipped.
+        A request's tool and arguments come only from its first ``pending``
+        event; later events can move it along TRANSITIONS but never change
+        what it is. An event that does not fit TRANSITIONS quarantines the
+        request: ``invalid`` records why and later events are ignored.
+        Audit events are observations, never transitions, so they are
+        skipped.
         """
-        state: dict | None = None
+        states: dict[str, dict] = {}
         for event in self.events():
-            if event.get("request_id") != request_id:
+            rid = event.get("request_id")
+            kind = event["type"]
+            if not rid or kind.startswith("audit:"):
                 continue
-            if str(event.get("type", "")).startswith("audit:"):
+            state = states.get(rid)
+            if state is not None and state.get("invalid"):
+                continue
+            current = state["last_event"] if state else None
+            if kind not in TRANSITIONS.get(current, ()):
+                if state is None:
+                    state = states[rid] = {"request_id": rid, "last_event": None}
+                state["invalid"] = f"{kind!r} cannot follow {current!r}"
                 continue
             if state is None:
-                state = {"request_id": request_id}
-            state.update({k: v for k, v in event.items() if k != "type"})
-            state["last_event"] = event["type"]
-        return state
+                state = states[rid] = {
+                    "request_id": rid,
+                    "tool": event.get("tool", ""),
+                    "args": event.get("args", {}),
+                    "args_sha256": event.get("args_sha256"),
+                    "created_at": event.get("created_at"),
+                }
+            elif kind in ("approved", "denied"):
+                state["decided_by"] = event.get("by")
+                state["decided_at"] = event.get("at")
+                if kind == "approved":
+                    state["approved_tool"] = event.get("tool")
+                    state["approved_args_sha256"] = event.get("args_sha256")
+            elif kind == "failed":
+                state["error"] = event.get("error")
+            state["last_event"] = kind
+        return states
+
+    def request_state(self, request_id: str) -> dict | None:
+        return self.states().get(request_id)
 
 
 @dataclass
@@ -232,6 +325,10 @@ class SendGate:
     # -- human side -------------------------------------------------------
 
     def approve(self, request_id: str, approver: str) -> dict:
+        with self._locked():
+            return self._approve(request_id, approver)
+
+    def _approve(self, request_id: str, approver: str) -> dict:
         state = self._require_pending(request_id)
         self.store.append(
             {
@@ -251,6 +348,10 @@ class SendGate:
         return state
 
     def deny(self, request_id: str, approver: str) -> dict:
+        with self._locked():
+            return self._deny(request_id, approver)
+
+    def _deny(self, request_id: str, approver: str) -> dict:
         state = self._require_pending(request_id)
         self.store.append(
             {"type": "denied", "request_id": request_id, "by": approver, "at": self._clock()}
@@ -302,41 +403,36 @@ class SendGate:
 
     def _claim(self, request_id: str) -> GateResult | tuple[str, dict]:
         """Check an approval and claim it. Call only under ``store.exclusive()``."""
-        events = [
-            e
-            for e in self.store.events()
-            if e.get("request_id") == request_id and not str(e.get("type", "")).startswith("audit:")
-        ]
-        if not events:
+        state = self.store.request_state(request_id)
+        if state is None:
             return GateResult("denied", "", f"no such request: {request_id}")
-        state = self.store.request_state(request_id) or {}
         tool = state.get("tool", "")
-        if any(e.get("type") in TERMINAL_EVENTS for e in events):
+        if state.get("last_event") in TERMINAL_EVENTS:
             self._audit("denied_replay", tool=tool, request_id=request_id)
             return GateResult("denied", tool, "already executed; approvals are single-use")
+        if state.get("invalid"):
+            self._audit("denied_tamper", tool=tool, request_id=request_id)
+            return GateResult(
+                "denied",
+                tool,
+                f"request log is inconsistent ({state['invalid']}); it is quarantined",
+            )
         if state.get("last_event") != "approved":
             return GateResult("denied", tool, f"request is {state.get('last_event')}, not approved")
         # The approval is bound to the exact tool and arguments recorded at
-        # request time. Folded state alone cannot be trusted for this: a
-        # later event carrying a different tool or different args would
-        # silently replace them. So verify three ways against the
-        # per-event record: the first pending event (the anchor), the
-        # approval event, and the tool and arguments about to run.
-        anchor = next((e for e in events if e.get("type") == "pending"), {})
-        approval = next((e for e in reversed(events) if e.get("type") == "approved"), {})
-        recorded = anchor.get("args_sha256")
-        approved_hash = approval.get("args_sha256")
+        # request time. The fold already takes both from the first pending
+        # event only; this re-checks the stored hash against the arguments
+        # and against what the approval event carries.
         args = state.get("args", {})
-        actual = _hash_args(args)
-        recorded_tool = anchor.get("tool")
-        approved_tool = approval.get("tool")
+        recorded = state.get("args_sha256")
+        approved_hash = state.get("approved_args_sha256")
+        approved_tool = state.get("approved_tool")
         if (
             recorded is None
-            or actual != recorded
+            or _hash_args(args) != recorded
             or (approved_hash is not None and approved_hash != recorded)
-            or not recorded_tool
-            or tool != recorded_tool
-            or (approved_tool is not None and approved_tool != recorded_tool)
+            or not tool
+            or (approved_tool is not None and approved_tool != tool)
         ):
             self._audit("denied_tamper", tool=tool, request_id=request_id)
             return GateResult(
@@ -352,23 +448,35 @@ class SendGate:
         self.store.append({**event, "at": self._clock()})
 
     def pending(self) -> list[dict]:
-        ids: list[str] = []
-        for event in self.store.events():
-            rid = event.get("request_id")
-            if rid and rid not in ids:
-                ids.append(rid)
-        states = [self.store.request_state(rid) for rid in ids]
-        return [s for s in states if s and s.get("last_event") == "pending"]
+        """Requests awaiting a decision, oldest first. Quarantined ones are excluded."""
+        return [
+            state
+            for state in self.store.states().values()
+            if state.get("last_event") == "pending" and not state.get("invalid")
+        ]
+
+    def quarantined(self) -> list[dict]:
+        """Requests whose log broke the lifecycle rules. They can never execute."""
+        return [state for state in self.store.states().values() if state.get("invalid")]
 
     # -- internals --------------------------------------------------------
 
-    def _require_pending(self, request_id: str) -> dict:
+    @contextmanager
+    def _locked(self) -> Iterator[None]:
         try:
-            state = self.store.request_state(request_id)
+            with self.store.exclusive():
+                yield
+        except GateError:
+            raise
         except Exception as exc:
             raise GateError(f"approval store unavailable: {exc}") from exc
+
+    def _require_pending(self, request_id: str) -> dict:
+        state = self.store.request_state(request_id)
         if state is None:
             raise GateError(f"no such request: {request_id}")
+        if state.get("invalid"):
+            raise GateError(f"request {request_id} is quarantined: {state['invalid']}")
         if state.get("last_event") != "pending":
             raise GateError(f"request {request_id} is {state.get('last_event')}, not pending")
         return state
@@ -400,9 +508,16 @@ def main(argv: list[str] | None = None) -> int:
 
     gate = SendGate(manifest={}, executors={}, store=ApprovalStore(Path(args.store)))
     if args.cmd == "list":
-        for state in gate.pending():
+        try:
+            pending, quarantined = gate.pending(), gate.quarantined()
+        except (OSError, StoreCorrupt) as exc:
+            print(f"refused: approval store unreadable: {exc}", file=sys.stderr)
+            return 1
+        for state in pending:
             args_json = json.dumps(state.get("args", {}), ensure_ascii=False)
             print(f"{state['request_id']}  {state['tool']}  args={args_json}")
+        for state in quarantined:
+            print(f"{state['request_id']}  QUARANTINED  {state['invalid']}", file=sys.stderr)
         return 0
     try:
         if args.cmd == "approve":
