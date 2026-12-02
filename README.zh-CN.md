@@ -28,10 +28,11 @@
 ```
 python spec/validate_card.py cards/weekly-digest/card.json   # 按规格校验卡片
 python cards/weekly-digest/run_card.py                       # 看一次发送被拦下
-python -m gate --store card_store.jsonl list                  # 列出待批请求
-python -m gate --store card_store.jsonl show <id>             # 查看完整请求
-python -m gate --store card_store.jsonl approve <id> --by 你 --confirm <哈希前8位>
-python cards/weekly-digest/run_card.py execute <id>           # 执行，只发一次
+python -m gate --store cards/weekly-digest/card_store.jsonl --key-file <主机密钥> keygen   # 一次性生成审批密钥（存放在卡片读不到的位置）
+python -m gate --store cards/weekly-digest/card_store.jsonl list                  # 列出待批请求
+python -m gate --store cards/weekly-digest/card_store.jsonl show <id>             # 查看完整请求
+python -m gate --store cards/weekly-digest/card_store.jsonl --key-file <主机密钥> approve <id> --by 你 --confirm <哈希前8位>
+python cards/weekly-digest/run_card.py execute <id> --key-file <主机密钥>   # 执行，只发一次；只认主机密钥签名的批准
 ```
 
 ## 局限

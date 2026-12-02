@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from gate import review  # noqa: E402
-from gate.send_gate import GateError, SendGate  # noqa: E402
+from gate.send_gate import GateError, SendGate, generate_host_key  # noqa: E402
 
 CARD = ROOT / "cards/weekly-digest/card.json"
 RLO, PDF = "‮", "‬"
@@ -93,13 +93,20 @@ def test_cli_approve_requires_the_hash_confirmation(setup):
     gate, sent, _, store = setup
     rid = gate.call("feed.share", text="x").request_id
     sha = gate.store.request_state(rid)["args_sha256"]
-    assert cli(store, "approve", rid, "--by", "h").returncode == 2  # --confirm is required
-    wrong = cli(store, "approve", rid, "--by", "h", "--confirm", "deadbeef")
+    key = store.parent / "host" / "approval.key"
+    assert cli(store, "--key-file", str(key), "keygen").returncode == 0
+
+    def approve(*extra):
+        return cli(store, "--key-file", str(key), "approve", rid, "--by", "h", *extra)
+
+    assert approve().returncode == 2  # --confirm is required
+    wrong = approve("--confirm", "deadbeef")
     assert wrong.returncode == 1 and "confirmation does not match" in wrong.stderr
-    short = cli(store, "approve", rid, "--by", "h", "--confirm", sha[:4])
-    assert short.returncode == 1
-    ok = cli(store, "approve", rid, "--by", "h", "--confirm", sha[:8])
-    assert ok.returncode == 0
+    assert approve("--confirm", sha[:4]).returncode == 1
+    unkeyed = cli(store, "approve", rid, "--by", "h", "--confirm", sha[:8])
+    assert unkeyed.returncode == 1 and "--key-file" in unkeyed.stderr  # approvals are signed
+    ok = approve("--confirm", sha[:8])
+    assert ok.returncode == 0, ok.stderr
     assert gate.store.request_state(rid)["last_event"] == "approved"
 
 
@@ -169,8 +176,11 @@ def test_run_card_execute_exit_codes(tmp_path):
             check=False,
         )
 
+    key = tmp_path / "host" / "approval.key"
+    generate_host_key(key)
     assert run("execute").returncode == 2  # used to silently re-run the card
-    assert run("execute", "nosuchid").returncode == 1  # used to exit 0 on denial
+    assert run("execute", "nosuchid").returncode == 2  # executing needs the host key
+    assert run("execute", "nosuchid", "--key-file", str(key)).returncode == 1  # used to exit 0
     assert run("bogus").returncode == 2
 
 

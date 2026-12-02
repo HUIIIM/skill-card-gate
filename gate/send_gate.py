@@ -32,6 +32,11 @@ Fail-closed rules, everywhere:
   quarantines the request.
 - Every store line is hash-chained to the one before it; a broken chain
   makes the store unreadable, which blocks every send.
+- With a host key (``SendGate.with_host_key``), an approval only counts if
+  it carries an HMAC made with that key, and every host decision moves a
+  keyed anchor of the chain head. Code without the key, such as the card,
+  cannot forge an approval, and truncating the log below the anchor makes
+  the store unreadable.
 
 Every decision is appended to an audit log (JSON lines) that the gate
 never rewrites: executed, blocked_pending, approved, denied, sent,
@@ -46,9 +51,13 @@ for your database and the CLI for your UI without changing the rules.
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import hashlib
+import hmac
 import json
+import os
 import re
+import secrets
 import sys
 import threading
 import time
@@ -127,7 +136,8 @@ class ApprovalStore:
     line that was edited, removed or reordered makes the store unreadable,
     and every send then fails closed. The chain is tamper-evident, not
     tamper-proof: a writer with raw access can append correctly chained
-    lines. Anchoring the chain head outside the store is a separate step.
+    lines. ``SendGate.with_host_key`` adds signed approvals and a keyed
+    anchor of the chain head outside the store.
     """
 
     path: Path
@@ -249,6 +259,7 @@ class ApprovalStore:
                 if kind == "approved":
                     state["approved_tool"] = event.get("tool")
                     state["approved_args_sha256"] = event.get("args_sha256")
+                    state["approved_sig"] = event.get("sig")
             elif kind == "failed":
                 state["error"] = event.get("error")
             state["last_event"] = kind
@@ -274,6 +285,11 @@ class SendGate:
     # At most this many requests may wait for a decision at once; further
     # sends are denied instead of burying the approver. None = no limit.
     max_pending: int | None = 100
+    # The host's approval key. When set, an approval counts only if it carries
+    # an HMAC made with this key, and host decisions keep a keyed anchor of
+    # the chain head at anchor_path. The card's gate must never hold it.
+    approval_key: bytes | None = field(default=None, repr=False)
+    anchor_path: Path | None = None
 
     # -- construction -----------------------------------------------------
 
@@ -318,6 +334,22 @@ class SendGate:
         store = ApprovalStore(Path(store_path))
         audit = ApprovalStore(Path(audit_path)) if audit_path else store
         return cls(manifest=manifest, executors=executors, store=store, audit=audit)
+
+    def with_host_key(self, key_file: str | Path) -> SendGate:
+        """Return this gate holding the host's approval key.
+
+        The anchor is kept next to the key file, on the host's private
+        surface, not next to the store: code that can write the store must
+        not be able to roll the anchor back.
+        """
+        key_file = Path(key_file)
+        store_id = _store_id(self.store.path)
+        return dataclasses.replace(
+            self,
+            approval_key=load_host_key(key_file),
+            # One anchor per store, even when stores share a file name.
+            anchor_path=key_file.with_name(f"{self.store.path.name}.{store_id[:16]}.anchor"),
+        )
 
     # -- agent side -------------------------------------------------------
 
@@ -401,20 +433,22 @@ class SendGate:
                     "confirmation does not match the request's sha256; "
                     "read the hash from `show` and pass its first 8 or more characters"
                 )
-        self.store.append(
-            {
-                "type": "approved",
-                "request_id": request_id,
-                "by": approver,
-                "at": self._clock(),
-                # The approval carries the tool and the hash of the exact
-                # arguments it approves, so execution can verify all three
-                # agree: what was recorded at request time, what the
-                # approval carries, and what is about to run.
-                "tool": state.get("tool"),
-                "args_sha256": state.get("args_sha256"),
-            }
-        )
+        event = {
+            "type": "approved",
+            "request_id": request_id,
+            "by": approver,
+            "at": self._clock(),
+            # The approval carries the tool and the hash of the exact
+            # arguments it approves, so execution can verify all three
+            # agree: what was recorded at request time, what the
+            # approval carries, and what is about to run.
+            "tool": state.get("tool"),
+            "args_sha256": state.get("args_sha256"),
+        }
+        if self.approval_key is not None:
+            event["sig"] = self._sign_approval(event, self._epoch())
+        self.store.append(event)
+        self._anchor_head()
         self._audit("approved", request_id=request_id, by=approver)
         return state
 
@@ -429,6 +463,7 @@ class SendGate:
         if reason:
             event["reason"] = reason
         self.store.append(event)
+        self._anchor_head()
         self._audit("denied", request_id=request_id, by=approver)
         return state
 
@@ -476,6 +511,7 @@ class SendGate:
 
     def _claim(self, request_id: str) -> GateResult | tuple[str, dict]:
         """Check an approval and claim it. Call only under ``store.exclusive()``."""
+        self._check_anchor()
         state = self.store.request_state(request_id)
         if state is None:
             return GateResult("denied", "", f"no such request: {request_id}")
@@ -520,11 +556,142 @@ class SendGate:
                 "request mismatch: the tool or arguments to execute do not match "
                 "the tool and arguments recorded when the request was approved",
             )
+        if self.approval_key is None and self._store_has_signed_approvals():
+            # A store the host signs must not be executed by a gate without
+            # the key: that gate cannot tell a signed approval from a forged one.
+            self._audit("denied_unsigned", tool=tool, request_id=request_id)
+            return GateResult(
+                "denied",
+                tool,
+                "this store uses signed approvals; execute with the host key (with_host_key)",
+            )
+        if self.approval_key is not None:
+            sig = state.get("approved_sig")
+            expected = self._sign_approval(
+                {
+                    "type": "approved",
+                    "request_id": request_id,
+                    "by": state.get("decided_by"),
+                    "at": state.get("decided_at"),
+                    "tool": approved_tool,
+                    "args_sha256": approved_hash,
+                },
+                self._epoch(),
+            )
+            if not isinstance(sig, str) or not hmac.compare_digest(sig, expected):
+                self._audit("denied_unsigned", tool=tool, request_id=request_id)
+                return GateResult(
+                    "denied",
+                    tool,
+                    "the approval is not signed with the host's approval key; "
+                    "approve on the host's approval surface",
+                )
         self._append_lifecycle({"type": "executing", "request_id": request_id})
         return tool, args
 
     def _append_lifecycle(self, event: dict) -> None:
-        self.store.append({**event, "at": self._clock()})
+        with self.store.exclusive():
+            self.store.append({**event, "at": self._clock()})
+            self._anchor_head()
+
+    # -- host key: signed approvals and the chain-head anchor --------------
+
+    def _mac(self, payload: dict) -> str:
+        """HMAC over the payload and this store's identity.
+
+        Binding the store means an approval or anchor made for one store
+        does not verify in another, even under the same host key.
+        """
+        assert self.approval_key is not None
+        bound = {"store": _store_id(self.store.path), **payload}
+        message = json.dumps(bound, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+        return hmac.new(self.approval_key, message.encode("utf-8"), hashlib.sha256).hexdigest()
+
+    def _sign_approval(self, event: dict, epoch: str) -> str:
+        """Sign an approval for this store and this store generation.
+
+        ``epoch`` is the random value held in the store's anchor. A store
+        rotated in place (archived, anchor removed, a new store at the same
+        path) gets a new epoch, so approvals from an earlier generation no
+        longer verify.
+        """
+        fields = ("type", "request_id", "by", "at", "tool", "args_sha256")
+        return self._mac({"approval": {name: event.get(name) for name in fields}, "epoch": epoch})
+
+    def _read_anchor(self) -> dict | None:
+        assert self.anchor_path is not None
+        if not self.anchor_path.exists():
+            return None
+        try:
+            anchor = json.loads(self.anchor_path.read_text(encoding="utf-8"))
+            return {
+                "count": int(anchor["count"]),
+                "head": str(anchor["head"]),
+                "epoch": str(anchor["epoch"]),
+                "mac": str(anchor["mac"]),
+            }
+        except Exception as exc:
+            raise StoreCorrupt(f"the anchor is unreadable: {exc}") from exc
+
+    def _epoch(self) -> str:
+        """This store generation's epoch, starting one if it has no anchor yet.
+
+        Call under the lock, after _check_anchor.
+        """
+        anchor = self._read_anchor()
+        if anchor is not None:
+            return anchor["epoch"]
+        self._anchor_head(epoch=secrets.token_hex(16))
+        anchor = self._read_anchor()
+        assert anchor is not None
+        return anchor["epoch"]
+
+    def _store_has_signed_approvals(self) -> bool:
+        return any(e["type"] == "approved" and "sig" in e for e in self.store.events())
+
+    def _anchor_head(self, epoch: str | None = None) -> None:
+        """Record the chain head, keyed, after a host write. Call under the lock."""
+        if self.approval_key is None or self.anchor_path is None:
+            return
+        if epoch is None:
+            current = self._read_anchor()
+            epoch = current["epoch"] if current is not None else secrets.token_hex(16)
+        lines = self.store._lines()
+        body = {
+            "count": len(lines),
+            "head": _line_hash(lines[-1]) if lines else GENESIS,
+            "epoch": epoch,
+        }
+        anchor = {**body, "mac": self._mac({"anchor": body})}
+        tmp = self.anchor_path.with_name(self.anchor_path.name + ".tmp")
+        tmp.write_text(json.dumps(anchor, sort_keys=True), encoding="utf-8")
+        os.replace(tmp, self.anchor_path)
+
+    def _check_anchor(self) -> None:
+        """Refuse a store that was cut back below the last host write.
+
+        Raises StoreCorrupt. Lines after the anchor (new pending requests
+        from the card) are fine; the anchored prefix must be intact.
+        """
+        if self.approval_key is None or self.anchor_path is None:
+            return
+        lines = self.store._lines()
+        anchor = self._read_anchor()
+        if anchor is None:
+            if self._store_has_signed_approvals():
+                raise StoreCorrupt("the store has signed approvals but its anchor is missing")
+            return
+        count, head = anchor["count"], anchor["head"]
+        body = {"count": count, "head": head, "epoch": anchor["epoch"]}
+        if not hmac.compare_digest(anchor["mac"], self._mac({"anchor": body})):
+            raise StoreCorrupt("the anchor is not signed with the host's approval key")
+        if count < 0 or len(lines) < count:
+            raise StoreCorrupt(
+                f"the store has {len(lines)} lines but the anchor records {count}: "
+                "lines were removed from the end"
+            )
+        if (_line_hash(lines[count - 1]) if count else GENESIS) != head:
+            raise StoreCorrupt(f"line {count} does not match the anchored chain head")
 
     def pending(self) -> list[dict]:
         """Requests awaiting a decision, oldest first.
@@ -575,6 +742,7 @@ class SendGate:
             raise GateError(f"approval store unavailable: {exc}") from exc
 
     def _require_pending(self, request_id: str) -> dict:
+        self._check_anchor()
         state = self.store.request_state(request_id)
         if state is None:
             raise GateError(f"no such request: {request_id}")
@@ -600,12 +768,51 @@ class SendGate:
             pass  # audit failure must never turn a refusal into an execution
 
 
+def _store_id(path: Path) -> str:
+    """The identity a host signature is bound to: the store's resolved path.
+
+    Moving a store invalidates its approvals and anchor, which fails closed.
+    """
+    return hashlib.sha256(str(Path(path).resolve()).encode("utf-8")).hexdigest()
+
+
+def generate_host_key(path: str | Path) -> Path:
+    """Create a new approval key file, readable only by its owner."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="ascii") as fh:
+        fh.write(secrets.token_hex(32) + "\n")
+    return path
+
+
+def load_host_key(path: str | Path) -> bytes:
+    """Read an approval key file. Refuses a key others can read (POSIX)."""
+    path = Path(path)
+    try:
+        if os.name == "posix" and path.stat().st_mode & 0o077:
+            raise GateError(f"approval key {path} is readable by others; chmod 600 it")
+        key = bytes.fromhex(path.read_text(encoding="ascii").strip())
+    except GateError:
+        raise
+    except Exception as exc:
+        raise GateError(f"approval key unavailable: {exc}") from exc
+    if len(key) < 32:
+        raise GateError("approval key is shorter than 32 bytes")
+    return key
+
+
 def main(argv: list[str] | None = None) -> int:
     from . import review
 
     parser = argparse.ArgumentParser(prog="send_gate", description="Human side of the send gate")
-    parser.add_argument("--store", required=True, help="path to the approval store (JSON lines)")
+    parser.add_argument("--store", help="path to the approval store (JSON lines)")
+    parser.add_argument(
+        "--key-file",
+        help="the host's approval key; required to approve. Keep it where the card cannot read it",
+    )
     sub = parser.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("keygen", help="create a new approval key at --key-file (mode 600)")
     sub.add_parser("list", help="one line per pending request; review each with `show`")
     show = sub.add_parser("show", help="the full request: tool, every argument, hash, warnings")
     show.add_argument("request_id")
@@ -623,6 +830,17 @@ def main(argv: list[str] | None = None) -> int:
     deny.add_argument("--reason", help="why; kept with the denial and returned to the card")
     args = parser.parse_args(argv)
 
+    if args.cmd == "keygen":
+        if not args.key_file:
+            parser.error("keygen needs --key-file")
+        try:
+            print(f"wrote {generate_host_key(args.key_file)}")
+        except FileExistsError:
+            print(f"refused: {args.key_file} already exists", file=sys.stderr)
+            return 1
+        return 0
+    if not args.store:
+        parser.error("--store is required")
     gate = SendGate(manifest={}, executors={}, store=ApprovalStore(Path(args.store)))
     now = time.time()
     try:
@@ -642,9 +860,14 @@ def main(argv: list[str] | None = None) -> int:
             print(review.render(found, now))
             return 0
         if args.cmd == "approve":
+            if not args.key_file:
+                raise GateError("approve needs --key-file: approvals are signed with the host key")
+            gate = gate.with_host_key(args.key_file)
             gate.approve(args.request_id, args.by, confirm=args.confirm)
             print(f"approved {args.request_id} by {args.by}")
         else:
+            if args.key_file:
+                gate = gate.with_host_key(args.key_file)
             gate.deny(args.request_id, args.by, reason=args.reason)
             print(f"denied {args.request_id} by {args.by}")
     except (OSError, StoreCorrupt) as exc:
