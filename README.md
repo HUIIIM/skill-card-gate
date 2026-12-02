@@ -9,7 +9,7 @@ An open spec for feed-native skill cards - small skills that ride next to a post
 <img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-green"/>
 <img alt="Python 3.10+" src="https://img.shields.io/badge/python-3.10%2B-blue"/>
 <img alt="Dependencies: none" src="https://img.shields.io/badge/dependencies-none-brightgreen"/>
-<img alt="Tests" src="https://img.shields.io/badge/tests-95%20passing-brightgreen"/>
+<img alt="Tests" src="https://img.shields.io/badge/tests-109%20passing-brightgreen"/>
 </p>
 
 ---
@@ -68,7 +68,7 @@ git clone https://github.com/HUIIIM/skill-card-gate
 cd skill-card-gate
 python spec/validate_card.py cards/weekly-digest/card.json   # check a card against the spec
 python cards/weekly-digest/run_card.py                       # watch a send get blocked
-python -m pytest tests/ -q                                   # 95 tests + 2 known-gap xfails
+python -m pytest tests/ -q                                   # 109 tests + 2 known-gap xfails
 ```
 
 No runtime dependencies. Python 3.10+, standard library only. (The test suite uses pytest — a development dependency, not needed to run the gate.)
@@ -77,10 +77,13 @@ No runtime dependencies. Python 3.10+, standard library only. (The test suite us
 
 Every card ships one manifest (`card.json`), checked against [`spec/skill-card.schema.json`](spec/skill-card.schema.json):
 
-- **card** - id, name, version, author, description, entrypoint.
+- **spec_version** - the version of this spec the card conforms to, currently `"0.2"`. A host refuses a version it does not know.
+- **card** - id, name, version, author, description, entry. Optionally `publisher`: a domain, key id and signature that bind the card to a publisher. The reference validator checks only its shape; verifying the signature is the host's job.
 - **tools** - every tool the card may call, declared once, each at exactly one tier: `read` (look, fetch), `draft` (prepare, stays inside), `send` (leaves the system, or commits you in front of another person). Tier follows effect, not the tool's name.
 - **gate** - `send_requires_human_approval` is normatively `true`. A card that opts out is not a conforming card, and validators reject it.
 - **distribution** - how the card rides in a feed (attached to a post is the native form) and whether it runs sandboxed.
+
+Updates are re-consented. `python spec/validate_card.py new/card.json --against old/card.json` exits 3 and lists every escalation when a new version declares a tool the old one did not or raises a tool's tier. The host must treat such an update as a new install and show the new permissions again.
 
 The gate loads the card manifest itself (`SendGate.from_files("card.json", ...)`), so the manifest that is validated and shown to users is the manifest that is enforced. A card that sets `send_requires_human_approval` to anything but `true`, or has no `gate` section, is refused at load time. `gate.audit_log` names a separate audit file next to the store.
 
@@ -102,6 +105,7 @@ tests/test_gate_contract.py       The gate's basic contract, restored from agent
 tests/test_llm06.py               Prompt-injection and excessive-agency tests
 tests/test_validator_parity.py    Validator and JSON Schema agree on 37 good and bad cards
 tests/test_approval_surface.py    Review view, hash confirmation, expiry, queue cap, exit codes
+tests/test_spec_v02.py            Spec version, publisher shape, update escalation, deny reasons
 ```
 
 ## How it works

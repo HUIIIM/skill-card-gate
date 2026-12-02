@@ -52,6 +52,10 @@ MUST_PASS = {
     "tool name with hyphen and underscore": _with(["tools"], {"my-tool_v2.x": {"tier": "draft"}}),
     "attach profile": _with(["distribution", "attach"], "profile"),
     "sandbox false": _with(["distribution", "sandbox"], False),
+    "with publisher": _with(
+        ["card", "publisher"],
+        {"domain": "cards.example.com", "key_id": "2026-key-1", "signature": "A" * 43},
+    ),
 }
 
 MUST_FAIL = {
@@ -84,6 +88,17 @@ MUST_FAIL = {
     "attach not in enum": _with(["distribution", "attach"], "email"),
     "sandbox not boolean": _with(["distribution", "sandbox"], "yes"),
     "missing entry": _without(["card", "entry"]),
+    "missing spec_version": _without(["spec_version"]),
+    "unknown spec_version": _with(["spec_version"], "9.9"),
+    "publisher missing signature": _with(
+        ["card", "publisher"], {"domain": "cards.example.com", "key_id": "k"}
+    ),
+    "publisher bad domain": _with(
+        ["card", "publisher"], {"domain": "not a domain", "key_id": "k", "signature": "A" * 43}
+    ),
+    "publisher short signature": _with(
+        ["card", "publisher"], {"domain": "cards.example.com", "key_id": "k", "signature": "abc"}
+    ),
 }
 
 

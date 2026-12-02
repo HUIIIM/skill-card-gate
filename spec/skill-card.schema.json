@@ -1,12 +1,13 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/HUIIIM/skill-card-gate/spec/skill-card.schema.json",
+  "$id": "https://raw.githubusercontent.com/HUIIIM/skill-card-gate/main/spec/skill-card.schema.json",
   "title": "Feed Skill Card Manifest",
   "description": "A skill card is a small, auditable skill that rides next to a post in a feed. The manifest is the contract: identity, what the card may do (declared per tool, at an honest tier), and how it is distributed. A card whose manifest is missing, invalid, or silent about a tool is denied by the gate - there is no default tier.",
   "type": "object",
   "additionalProperties": false,
-  "required": ["card", "tools", "gate"],
+  "required": ["spec_version", "card", "tools", "gate"],
   "properties": {
+    "spec_version": {"const": "0.2", "description": "Version of this spec the card conforms to. A host refuses a version it does not know."},
     "card": {
       "type": "object",
       "additionalProperties": false,
@@ -18,7 +19,18 @@
         "author": {"type": "string", "minLength": 1, "pattern": "\\S"},
         "description": {"type": "string", "minLength": 1, "pattern": "\\S"},
         "entry": {"type": "string", "minLength": 1, "pattern": "\\S", "description": "Entrypoint the host invokes when a user taps the card."},
-        "homepage": {"type": "string"}
+        "homepage": {"type": "string"},
+        "publisher": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["domain", "key_id", "signature"],
+          "description": "Who published the card, bound to a domain the publisher controls: a signature by the domain's published key over the card id, version and manifest hash. The reference validator checks only the shape; verifying the signature is the host's duty.",
+          "properties": {
+            "domain": {"type": "string", "pattern": "^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$"},
+            "key_id": {"type": "string", "minLength": 1, "pattern": "\\S"},
+            "signature": {"type": "string", "minLength": 16, "pattern": "^[A-Za-z0-9_-]+$"}
+          }
+        }
       }
     },
     "tools": {

@@ -1,4 +1,5 @@
 {
+  "spec_version": "0.2",
   "card": {
     "id": "weekly-digest",
     "name": "Weekly Digest Card",

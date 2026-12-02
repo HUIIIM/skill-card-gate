@@ -14,6 +14,9 @@ Key rules the schema carries:
 - every tool declares exactly one tier in {read, draft, send}
 - gate.send_requires_human_approval is true (a card that opts out of
   human approval for sends is not a conforming card)
+
+With ``--against <previous card.json>`` it also reports permission
+escalations between two versions of a card and exits 3 when there are any.
 """
 
 from __future__ import annotations
@@ -121,12 +124,44 @@ def validate(manifest: Any, schema: dict | None = None) -> list[str]:
     return errors
 
 
+def escalations(previous: dict, current: dict) -> list[str]:
+    """What an update gains over the version a user already installed.
+
+    Spec rule (v0.2): a new version that declares a tool the old one did not,
+    or moves a tool to a more powerful tier (read < draft < send), is a new
+    install. The host must show the new permissions and get consent again
+    before the update runs, as browsers do for extensions.
+    """
+    rank = {tier: i for i, tier in enumerate(TIERS)}
+    old = {name: spec.get("tier") for name, spec in previous.get("tools", {}).items()}
+    found = []
+    for name, spec in current.get("tools", {}).items():
+        tier = spec.get("tier")
+        if name not in old:
+            found.append(f"new tool {name!r} at tier {tier!r}")
+        elif rank.get(tier, len(TIERS)) > rank.get(old[name], -1):
+            found.append(f"tool {name!r} raised from {old[name]!r} to {tier!r}")
+    return found
+
+
+def _read(path: str) -> Any:
+    return json.loads(Path(path).read_text(encoding="utf-8"))
+
+
 def main(argv: list[str]) -> int:
-    if len(argv) != 2:
-        print("usage: validate_card.py <card.json>", file=sys.stderr)
+    args = argv[1:]
+    previous_path = None
+    if len(args) == 3 and args[1] == "--against":
+        previous_path = args[2]
+        args = args[:1]
+    if len(args) != 1:
+        print(
+            "usage: validate_card.py <card.json> [--against <previous card.json>]", file=sys.stderr
+        )
         return 2
     try:
-        manifest = json.loads(Path(argv[1]).read_text(encoding="utf-8"))
+        manifest = _read(args[0])
+        previous = _read(previous_path) if previous_path else None
     except (OSError, ValueError) as exc:
         print(f"invalid: cannot read manifest: {exc}")
         return 1
@@ -135,6 +170,13 @@ def main(argv: list[str]) -> int:
         for err in errors:
             print(f"invalid: {err}")
         return 1
+    if previous is not None:
+        gained = escalations(previous, manifest)
+        if gained:
+            for item in gained:
+                print(f"escalation: {item}")
+            print("this update needs fresh consent: treat it as a new install")
+            return 3
     print(
         f"valid: {manifest['card']['id']} v{manifest['card']['version']} "
         f"({len(manifest['tools'])} tools declared)"
