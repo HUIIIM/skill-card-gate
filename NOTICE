@@ -1,0 +1,14 @@
+skill-card-gate
+Copyright (c) 2026 Jiahui Miao. Licensed under the MIT License (see LICENSE).
+
+This project contains code derived from:
+
+  agent-send-gate - https://github.com/HUIIIM/agent-send-gate
+  Copyright (c) 2026 Jiahui Miao. MIT License.
+  gate/send_gate.py began as a byte-for-byte copy of agent-send-gate's
+  gate/send_gate.py (commit 4002ffa) and has since diverged: argument and
+  tool binding, locked execution, a hash-chained store, a monotonic
+  lifecycle, expiry and a queue cap were added here.
+
+Development-only dependencies (not shipped, not needed at run time) are
+listed with exact versions and hashes in requirements-dev.txt.

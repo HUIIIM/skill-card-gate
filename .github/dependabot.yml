@@ -1,0 +1,11 @@
+# Weekly update PRs for pinned Actions and the hash-locked dev requirements. vertciti standard SEC-2.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: pip
+    directory: /
+    schedule:
+      interval: weekly

@@ -1,18 +1,19 @@
-<h1 align="center">skill-card-gate</h1>
+# skill-card-gate
 
-<p align="center"><strong>Post the card anywhere. It still can't send without you.</strong><br/>
-An open spec for feed-native skill cards - small skills that ride next to a post - where every card carries its own permission declaration and every send is physically blocked until a human approves it.</p>
+An open spec and reference gate for feed-native skill cards. Each card declares its own permissions, and none of its sends leave until a human approves that exact request. It is for card authors and for feed hosts that run third-party cards.
 
-<p align="center">A card runs in the feed's sandbox. The sandbox governs what may <em>run</em>; this spec governs what may <em>leave</em>. Those are different problems, and feeds only solve the first one.</p>
+| | |
+|---|---|
+| Status | early: a reference implementation, not a hardened security control (see [Limits](#limits) and [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md)) |
+| Deployment | library and CLI; Python 3.10+, standard library only at run time |
+| Live demo | not deployed; `cards/weekly-digest/run_card.py` runs the whole flow locally |
+| Interfaces | Python API, CLI (`python -m gate`), JSON Schema for card manifests |
+| CI | ruff, mypy and pytest on Python 3.10 to 3.13 ([ci.yml](.github/workflows/ci.yml)) |
+| Licence | MIT ([LICENSE](LICENSE), [NOTICE](NOTICE)) |
+| Languages | English · 简体中文 ([README.zh-CN.md](README.zh-CN.md)) |
+| Contact | security: [SECURITY.md](SECURITY.md) · product: [vertciti.com](https://vertciti.com) |
 
-<p align="center">
-<img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-green"/>
-<img alt="Python 3.10+" src="https://img.shields.io/badge/python-3.10%2B-blue"/>
-<img alt="Dependencies: none" src="https://img.shields.io/badge/dependencies-none-brightgreen"/>
-<img alt="Tests" src="https://img.shields.io/badge/tests-109%20passing-brightgreen"/>
-</p>
-
----
+A card runs in the feed's sandbox. The sandbox governs what may *run*; this spec governs what may *leave*. Those are different problems, and feeds only solve the first one.
 
 A skill card is a mini-tool a creator attaches to a post: readers tap it right in the feed and it does something useful on the spot - summarizes the thread, drafts a reply, builds a digest. Useful cards eventually want to *send*: post the reply, share the digest, message the author. That is exactly where trust breaks, because a card distributed by strangers should never hold send power on its own.
 
@@ -32,10 +33,10 @@ card: trying to share the digest to the feed (tier=send)
 The human side is four commands. `list` shows one line per request. `show` prints the whole request: every argument in full, its hash and its age. Hidden or reordering characters are escaped and look-alike words are flagged. `approve` needs the first characters of that hash, so approving is a second, separate step from reading:
 
 ```
-$ python -m gate.send_gate --store card_store.jsonl list
+$ python -m gate --store card_store.jsonl list
 c81ff7f4e217  feed.share  sha256:86340dd84803  0s old
 
-$ python -m gate.send_gate --store card_store.jsonl show c81ff7f4e217
+$ python -m gate --store card_store.jsonl show c81ff7f4e217
 request   c81ff7f4e217
 tool      feed.share
 sha256    86340dd84803141ba5fb0689e8c658ef34c2f2559ddc79952124beb114782795
@@ -49,7 +50,7 @@ arguments:
     | - Fri: weekly notes published; three follow-ups opened for next week.
 To approve, confirm the hash: --confirm 86340dd8
 
-$ python -m gate.send_gate --store card_store.jsonl approve c81ff7f4e217 --by you --confirm 86340dd8
+$ python -m gate --store card_store.jsonl approve c81ff7f4e217 --by you --confirm 86340dd8
 approved c81ff7f4e217 by you
 
 $ python cards/weekly-digest/run_card.py execute c81ff7f4e217
@@ -68,10 +69,11 @@ git clone https://github.com/HUIIIM/skill-card-gate
 cd skill-card-gate
 python spec/validate_card.py cards/weekly-digest/card.json   # check a card against the spec
 python cards/weekly-digest/run_card.py                       # watch a send get blocked
-python -m pytest tests/ -q                                   # 109 tests + 2 known-gap xfails
+python -m pip install --require-hashes --no-deps -r requirements-dev.txt   # dev tools, hash-locked
+python -m pytest -q                                          # 110 tests + 2 known-gap xfails
 ```
 
-No runtime dependencies. Python 3.10+, standard library only. (The test suite uses pytest — a development dependency, not needed to run the gate.)
+No runtime dependencies: the gate and the validator use the Python 3.10+ standard library only. pytest, ruff, mypy and jsonschema are development tools, pinned with hashes in `requirements-dev.txt`.
 
 ## The card manifest
 
@@ -125,10 +127,16 @@ tests/test_spec_v02.py            Spec version, publisher shape, update escalati
 - **Approval quality is on the human.** The gate guarantees a human sees the real content and destination before anything leaves. It cannot make them read it.
 - **The reference gate is not yet a hardened security control.** Known gaps, tracked in issue #4: a writer with raw store access can still append a correctly chained approval line for a request nobody approved (tool or argument substitution, replay after a send, and concurrent double execution *are* refused; approvals are not yet authenticated, so a writer with raw store access is inside the trust boundary, which is why the gate must run outside the card's process); the lock is a local file lock, so the store must not be shared across hosts without a database-backed store; CLI approver identity is recorded as given, not authenticated.
 
+## Security
+
+Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md). The threat model, the open gaps and the deployment rules for hosts are in [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md). Product context is in [docs/PRODUCT.md](docs/PRODUCT.md), and the change history is in [CHANGELOG.md](CHANGELOG.md).
+
 ## Series
 
-This is the second pack in a small series on send rights for agents. The first, [agent-send-gate](https://github.com/HUIIIM/agent-send-gate), is the general tool-layer template this gate is reused from; this pack takes the same rule into feed-native skill cards, where distribution is one tap and trust has to travel with the card.
+This is the second pack in a small series on send rights for agents. The first, [agent-send-gate](https://github.com/HUIIIM/agent-send-gate), is the general tool-layer template this gate is derived from; this pack takes the same rule into feed-native skill cards, where distribution is one tap and trust has to travel with the card.
 
-## License
+## Licence
 
-MIT. Copyright (c) 2026 Jiahui Miao. See [LICENSE](LICENSE).
+MIT. Copyright (c) 2026 Jiahui Miao. See [LICENSE](LICENSE); derived code is credited in [NOTICE](NOTICE).
+
+Built by [vertciti](https://vertciti.com).
