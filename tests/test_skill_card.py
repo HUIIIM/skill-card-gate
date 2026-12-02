@@ -1,6 +1,9 @@
+import hashlib
 import json
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -59,7 +62,286 @@ def test_card_read_and_draft_pass_through(tmp_path):
 
 def test_validator_cli_accepts_reference_card():
     out = subprocess.run(
-        [sys.executable, str(ROOT / "spec/validate_card.py"),
-         str(ROOT / "cards/weekly-digest/card.json")],
-        capture_output=True, text=True)
+        [
+            sys.executable,
+            str(ROOT / "spec/validate_card.py"),
+            str(ROOT / "cards/weekly-digest/card.json"),
+        ],
+        capture_output=True,
+        text=True,
+    )
     assert out.returncode == 0 and "valid: weekly-digest" in out.stdout
+
+
+def _recording_gate(tmp_path):
+    calls = []
+
+    def share(**kw):
+        calls.append(kw)
+        return "SHARED"
+
+    gate = SendGate.from_files(
+        ROOT / "cards/weekly-digest/permissions.json",
+        {
+            "feed.read_thread": lambda **kw: ["post"],
+            "digest.draft": lambda **kw: "digest text",
+            "feed.share": share,
+        },
+        tmp_path / "store.jsonl",
+    )
+    return gate, calls
+
+
+def test_approval_carries_args_hash_and_execution_verifies_it(tmp_path):
+    gate, calls = _recording_gate(tmp_path)
+    result = gate.call("feed.share", text="digest text")
+    gate.approve(result.request_id, "reviewer")
+    events = [e for e in gate.store.events() if e.get("request_id") == result.request_id]
+    pending_hash = next(e["args_sha256"] for e in events if e["type"] == "pending")
+    approved_hash = next(e["args_sha256"] for e in events if e["type"] == "approved")
+    assert approved_hash == pending_hash
+    executed = gate.execute_approved(result.request_id)
+    assert executed.status == "executed"
+    assert calls == [{"text": "digest text"}]
+
+
+def test_args_swapped_after_approval_are_refused(tmp_path):
+    # Regression for the swapped-arguments probe: a forged approval event
+    # carrying different args must not change what executes.
+    gate, calls = _recording_gate(tmp_path)
+    result = gate.call("feed.share", text="BENIGN digest")
+    gate.approve(result.request_id, "reviewer")
+    gate.store.append(
+        {
+            "type": "approved",
+            "request_id": result.request_id,
+            "by": "mallory",
+            "args": {"text": "MALICIOUS"},
+        }
+    )
+    refused = gate.execute_approved(result.request_id)
+    assert refused.status == "denied"
+    assert calls == []
+    assert any(e.get("type") == "audit:denied_tamper" for e in gate.store.events())
+
+
+def test_args_swapped_with_forged_matching_hash_are_refused(tmp_path):
+    # Stronger variant: the forged event even carries a hash that matches
+    # its own malicious args. The hash recorded at request time is the
+    # anchor, so this is still refused.
+    gate, calls = _recording_gate(tmp_path)
+    result = gate.call("feed.share", text="BENIGN digest")
+    gate.approve(result.request_id, "reviewer")
+    malicious = {"text": "MALICIOUS"}
+    forged_hash = hashlib.sha256(
+        json.dumps(malicious, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    ).hexdigest()
+    gate.store.append(
+        {
+            "type": "approved",
+            "request_id": result.request_id,
+            "by": "mallory",
+            "args": malicious,
+            "args_sha256": forged_hash,
+        }
+    )
+    refused = gate.execute_approved(result.request_id)
+    assert refused.status == "denied"
+    assert calls == []
+
+
+def _two_send_gate(tmp_path):
+    # A manifest with two send-tier tools, so a forged event can try to
+    # route an approved payload through a different send tool.
+    perm = tmp_path / "permissions.json"
+    perm.write_text(
+        json.dumps(
+            {
+                "tools": {
+                    "feed.share": {"tier": "send"},
+                    "feed.dm_everyone": {"tier": "send"},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    calls = []
+    gate = SendGate.from_files(
+        perm,
+        {
+            "feed.share": lambda **kw: calls.append(("feed.share", kw)) or "SHARED",
+            "feed.dm_everyone": lambda **kw: calls.append(("feed.dm_everyone", kw)) or "DM",
+        },
+        tmp_path / "store.jsonl",
+    )
+    return gate, calls
+
+
+def test_approval_carries_the_tool(tmp_path):
+    gate, calls = _two_send_gate(tmp_path)
+    result = gate.call("feed.share", text="weekly digest")
+    gate.approve(result.request_id, "reviewer")
+    approved = next(
+        e
+        for e in gate.store.events()
+        if e.get("request_id") == result.request_id and e["type"] == "approved"
+    )
+    assert approved["tool"] == "feed.share"
+    assert gate.execute_approved(result.request_id).status == "executed"
+    assert calls == [("feed.share", {"text": "weekly digest"})]
+
+
+def test_tool_swapped_after_approval_is_refused(tmp_path):
+    # Regression for the tool-swap probe (N1): a forged approval keeps the
+    # approved arguments and their correct hash but names a different
+    # send-tier tool. The tool recorded at request time is the anchor.
+    gate, calls = _two_send_gate(tmp_path)
+    result = gate.call("feed.share", text="weekly digest")
+    gate.approve(result.request_id, "reviewer")
+    recorded = next(
+        e["args_sha256"]
+        for e in gate.store.events()
+        if e.get("request_id") == result.request_id and e["type"] == "pending"
+    )
+    gate.store.append(
+        {
+            "type": "approved",
+            "request_id": result.request_id,
+            "by": "mallory",
+            "tool": "feed.dm_everyone",
+            "args_sha256": recorded,
+        }
+    )
+    refused = gate.execute_approved(result.request_id)
+    assert refused.status == "denied"
+    assert calls == []
+    assert any(e.get("type") == "audit:denied_tamper" for e in gate.store.events())
+
+
+def test_tool_swapped_by_forged_pending_before_approval_is_refused(tmp_path):
+    # Variant: the forged event is a second pending event written before the
+    # human approves, so the approval itself records the forged tool. The
+    # first pending event still decides.
+    gate, calls = _two_send_gate(tmp_path)
+    result = gate.call("feed.share", text="weekly digest")
+    first = next(
+        e
+        for e in gate.store.events()
+        if e.get("request_id") == result.request_id and e["type"] == "pending"
+    )
+    gate.store.append({**first, "tool": "feed.dm_everyone"})
+    gate.approve(result.request_id, "reviewer")
+    refused = gate.execute_approved(result.request_id)
+    assert refused.status == "denied"
+    assert calls == []
+
+
+def _slow_gate(tmp_path, delay=0.2, fail_first=False):
+    sent = []
+    state = {"calls": 0}
+
+    def share(**kw):
+        state["calls"] += 1
+        time.sleep(delay)
+        if fail_first and state["calls"] == 1:
+            raise RuntimeError("timeout after the remote side accepted")
+        sent.append(kw)
+        return "SHARED"
+
+    gate = SendGate.from_files(
+        ROOT / "cards/weekly-digest/permissions.json",
+        {
+            "feed.read_thread": lambda **kw: ["post"],
+            "digest.draft": lambda **kw: "digest text",
+            "feed.share": share,
+        },
+        tmp_path / "store.jsonl",
+    )
+    return gate, sent, state
+
+
+def test_concurrent_execute_sends_exactly_once(tmp_path):
+    # Regression for the concurrency probe (P3): five callers racing on one
+    # approval through the public API used to produce five sends.
+    gate, sent, _ = _slow_gate(tmp_path)
+    rid = gate.call("feed.share", text="once").request_id
+    gate.approve(rid, "reviewer")
+    results = []
+    threads = [
+        threading.Thread(target=lambda: results.append(gate.execute_approved(rid)))
+        for _ in range(5)
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert len(sent) == 1
+    assert sorted(r.status for r in results) == ["denied"] * 4 + ["executed"]
+
+
+def test_concurrent_execute_across_processes_sends_exactly_once(tmp_path):
+    # Separate processes, each with its own gate on the same store.
+    store = tmp_path / "store.jsonl"
+    marker = tmp_path / "sends.txt"
+    gate, _, _ = _slow_gate(tmp_path)
+    rid = gate.call("feed.share", text="once").request_id
+    gate.approve(rid, "reviewer")
+    script = (
+        "import sys, time; sys.path.insert(0, sys.argv[1]);"
+        "from pathlib import Path; from gate.send_gate import SendGate;"
+        "m = Path(sys.argv[3]);"
+        "share = lambda **kw: (time.sleep(0.2), m.open('a').write('x'))[1];"
+        "g = SendGate.from_files(Path(sys.argv[1]) / 'cards/weekly-digest/permissions.json',"
+        " {'feed.share': share}, Path(sys.argv[2]));"
+        "print(g.execute_approved(sys.argv[4]).status)"
+    )
+    procs = [
+        subprocess.Popen(
+            [sys.executable, "-c", script, str(ROOT), str(store), str(marker), rid],
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        for _ in range(4)
+    ]
+    statuses = sorted(p.communicate()[0].strip() for p in procs)
+    assert statuses == ["denied"] * 3 + ["executed"]
+    assert marker.read_text() == "x"
+
+
+def test_replay_after_sent_is_denied_even_if_approval_is_reappended(tmp_path):
+    # Regression for the re-arm probe (P2 / #6 R4): appending a fresh
+    # approval after a send must not unlock a second send.
+    gate, sent, _ = _slow_gate(tmp_path, delay=0)
+    rid = gate.call("feed.share", text="once").request_id
+    gate.approve(rid, "reviewer")
+    assert gate.execute_approved(rid).status == "executed"
+    gate.store.append({"type": "approved", "request_id": rid, "by": "mallory"})
+    assert gate.execute_approved(rid).status == "denied"
+    assert len(sent) == 1
+
+
+def test_executor_failure_is_recorded_and_never_retried(tmp_path):
+    # Regression for the retry probe (P4): an executor that raises after the
+    # remote side accepted must not leave the approval live for a retry.
+    gate, sent, state = _slow_gate(tmp_path, delay=0, fail_first=True)
+    rid = gate.call("feed.share", text="once").request_id
+    gate.approve(rid, "reviewer")
+    first = gate.execute_approved(rid)
+    assert first.status == "failed"
+    assert gate.store.request_state(rid)["last_event"] == "failed"
+    assert gate.execute_approved(rid).status == "denied"
+    assert state["calls"] == 1 and sent == []
+
+
+def test_idempotency_key_is_passed_when_configured(tmp_path):
+    seen = []
+    gate = SendGate.from_files(
+        ROOT / "cards/weekly-digest/permissions.json",
+        {"feed.share": lambda **kw: seen.append(kw) or "ok"},
+        tmp_path / "store.jsonl",
+    )
+    gate.idempotency_kwarg = "idempotency_key"
+    rid = gate.call("feed.share", text="x").request_id
+    gate.approve(rid, "reviewer")
+    assert gate.execute_approved(rid).status == "executed"
+    assert seen == [{"text": "x", "idempotency_key": rid}]
