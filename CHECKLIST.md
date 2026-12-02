@@ -42,6 +42,9 @@ before a card is published or a host enables third-party cards.
 - [ ] The audit log is append-only from the card's point of view, and a
       missing or corrupt store blocks sends instead of waving them
       through.
+- [ ] The gate enforces the same manifest file that was validated and is
+      shown to users; there is no second permissions file that could
+      drift from it.
 - [ ] The card's declared manifest is shown to users before install:
       what it reads, what it drafts, what it may ask to send.
 - [ ] Denials are final for that request; a card that needs to retry

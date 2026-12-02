@@ -276,14 +276,36 @@ class SendGate:
         store_path: str | Path,
         audit_path: str | Path | None = None,
     ) -> SendGate:
+        """Build a gate from a card manifest (``card.json``).
+
+        The gate enforces the same file the validator checks and the host
+        shows to users, so the declared tiers and the enforced tiers cannot
+        drift apart. A card manifest must carry ``gate.send_requires_human_approval:
+        true``; one that opts out is refused. A bare ``{"tools": ...}``
+        manifest (the agent-send-gate format) is still accepted. When no
+        ``audit_path`` is given, a card's ``gate.audit_log`` is honoured,
+        resolved next to the store, so the audit trail is a separate file.
+        """
+        manifest_path = Path(manifest_path)
         try:
-            raw = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
+            raw = json.loads(manifest_path.read_text(encoding="utf-8"))
             manifest = {name: spec["tier"] for name, spec in raw["tools"].items()}
         except Exception as exc:  # missing/corrupt manifest -> deny all
             raise GateError(f"manifest unavailable or invalid: {exc}") from exc
         for name, tier in manifest.items():
             if tier not in TIERS:
                 raise GateError(f"tool {name!r} declares unknown tier {tier!r}")
+        gate_section = raw.get("gate")
+        if "card" in raw or gate_section is not None:
+            if not isinstance(gate_section, dict):
+                raise GateError("card manifest has no 'gate' section")
+            if gate_section.get("send_requires_human_approval") is not True:
+                raise GateError(
+                    "card manifest opts out of human approval "
+                    "(gate.send_requires_human_approval must be true)"
+                )
+            if audit_path is None and isinstance(gate_section.get("audit_log"), str):
+                audit_path = Path(store_path).parent / gate_section["audit_log"]
         store = ApprovalStore(Path(store_path))
         audit = ApprovalStore(Path(audit_path)) if audit_path else store
         return cls(manifest=manifest, executors=executors, store=store, audit=audit)

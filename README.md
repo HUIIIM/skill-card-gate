@@ -9,7 +9,7 @@ An open spec for feed-native skill cards - small skills that ride next to a post
 <img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-green"/>
 <img alt="Python 3.10+" src="https://img.shields.io/badge/python-3.10%2B-blue"/>
 <img alt="Dependencies: none" src="https://img.shields.io/badge/dependencies-none-brightgreen"/>
-<img alt="Tests" src="https://img.shields.io/badge/tests-24%20passing-brightgreen"/>
+<img alt="Tests" src="https://img.shields.io/badge/tests-28%20passing-brightgreen"/>
 </p>
 
 ---
@@ -52,7 +52,7 @@ git clone https://github.com/HUIIIM/skill-card-gate
 cd skill-card-gate
 python spec/validate_card.py cards/weekly-digest/card.json   # check a card against the spec
 python cards/weekly-digest/run_card.py                       # watch a send get blocked
-python -m pytest tests/ -q                                   # 24 tests: spec + gate promises
+python -m pytest tests/ -q                                   # 28 tests: spec + gate promises
 ```
 
 No runtime dependencies. Python 3.10+, standard library only. (The test suite uses pytest — a development dependency, not needed to run the gate.)
@@ -66,6 +66,8 @@ Every card ships one manifest (`card.json`), checked against [`spec/skill-card.s
 - **gate** - `send_requires_human_approval` is normatively `true`. A card that opts out is not a conforming card, and validators reject it.
 - **distribution** - how the card rides in a feed (attached to a post is the native form) and whether it runs sandboxed.
 
+The gate loads the card manifest itself (`SendGate.from_files("card.json", ...)`), so the manifest that is validated and shown to users is the manifest that is enforced. A card that sets `send_requires_human_approval` to anything but `true`, or has no `gate` section, is refused at load time. `gate.audit_log` names a separate audit file next to the store.
+
 Undeclared means denied: a tool missing from the manifest gets no default tier, and a missing or invalid manifest denies everything. Validate any card with `spec/validate_card.py` before you let it near a feed.
 
 ## What's in the pack
@@ -73,9 +75,8 @@ Undeclared means denied: a tool missing from the manifest gets no default tier, 
 ```
 spec/skill-card.schema.json       The card manifest spec (JSON Schema)
 spec/validate_card.py             Dependency-free validator for the same rules
-gate/send_gate.py                 The send gate (reused from HUIIIM/agent-send-gate, same author)
-cards/weekly-digest/card.json     A conforming card manifest
-cards/weekly-digest/permissions.json  The card's tools at honest tiers
+gate/send_gate.py                 The send gate (derived from HUIIIM/agent-send-gate, same author)
+cards/weekly-digest/card.json     A conforming card manifest, also the file the gate enforces
 cards/weekly-digest/run_card.py   The runnable story above, with fake executors
 CHECKLIST.md                      Pre-publish self-audit for card authors and hosts
 tests/test_skill_card.py          Spec and gate promises, as executable tests
@@ -87,7 +88,7 @@ tests/test_skill_card.py          Spec and gate promises, as executable tests
 - A human reviews the queue on a surface the card cannot write to (this CLI run by the human, or a host UI over the same store) and appends an approval or a denial. In the reference implementation that separation is a deployment duty, not something the code itself enforces — see Limits.
 - A separate executor step runs an approved request. Before executing, the gate re-computes the argument hash and checks the tool and that hash against what was recorded at request time and what the approval event carries; a mismatch is refused and audited as `denied_tamper`. The check and an `executing` claim happen under one exclusive store lock, so only one caller can run an approval. If the executor raises, the request is recorded as `failed` and is never retried, because the send may already have reached the other side; a new request must be approved. Pass `idempotency_kwarg` to hand the request id to the executor so a remote side can deduplicate.
 - A request's lifecycle only moves forward: `pending` → `approved` or `denied` → `executing` → `sent` or `failed`. Its tool and arguments come from its first `pending` event and nothing later can change them. Any event that does not fit, such as a second `pending` or a `sent` before approval, quarantines the request: it can no longer be approved or executed, and `list` reports it.
-- Every line of the store carries `prev`, the SHA-256 of the line before it. Reading verifies the chain, so an edited, deleted or reordered line makes the store unreadable and every send fails closed. This is tamper-evident, not tamper-proof: anchoring the chain head outside the store is a separate step.
+- Every line of the store carries `prev`, the SHA-256 of the line before it. Reading verifies the chain, so an edited, deleted or reordered line makes the store unreadable and every send fails closed. This is tamper-evident, not tamper-proof: truncating the newest lines, or appending correctly chained ones, needs the chain head anchored outside the store to detect, and that is a separate step.
 - Every step appends to an audit log. In this reference implementation the log is the same JSON-lines store, appended only through the gate; that makes it tamper-evident by convention, not tamper-proof against code running in the same process. A production host keeps the store on a surface card code cannot write to. If the store is unavailable or corrupt, sends stop: refusal is the default in every failure mode.
 
 ## Limits
