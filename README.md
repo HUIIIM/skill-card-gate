@@ -9,7 +9,7 @@ An open spec for feed-native skill cards - small skills that ride next to a post
 <img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-green"/>
 <img alt="Python 3.10+" src="https://img.shields.io/badge/python-3.10%2B-blue"/>
 <img alt="Dependencies: none" src="https://img.shields.io/badge/dependencies-none-brightgreen"/>
-<img alt="Tests" src="https://img.shields.io/badge/tests-44%20passing-brightgreen"/>
+<img alt="Tests" src="https://img.shields.io/badge/tests-84%20passing-brightgreen"/>
 </p>
 
 ---
@@ -52,7 +52,7 @@ git clone https://github.com/HUIIIM/skill-card-gate
 cd skill-card-gate
 python spec/validate_card.py cards/weekly-digest/card.json   # check a card against the spec
 python cards/weekly-digest/run_card.py                       # watch a send get blocked
-python -m pytest tests/ -q                                   # 44 tests + 2 known-gap xfails
+python -m pytest tests/ -q                                   # 84 tests + 2 known-gap xfails
 ```
 
 No runtime dependencies. Python 3.10+, standard library only. (The test suite uses pytest — a development dependency, not needed to run the gate.)
@@ -68,13 +68,13 @@ Every card ships one manifest (`card.json`), checked against [`spec/skill-card.s
 
 The gate loads the card manifest itself (`SendGate.from_files("card.json", ...)`), so the manifest that is validated and shown to users is the manifest that is enforced. A card that sets `send_requires_human_approval` to anything but `true`, or has no `gate` section, is refused at load time. `gate.audit_log` names a separate audit file next to the store.
 
-Undeclared means denied: a tool missing from the manifest gets no default tier, and a missing or invalid manifest denies everything. Validate any card with `spec/validate_card.py` before you let it near a feed.
+Undeclared means denied: a tool missing from the manifest gets no default tier, and a missing or invalid manifest denies everything. Validate any card with `spec/validate_card.py` before you let it near a feed. The validator has no rules of its own: it applies `spec/skill-card.schema.json`, refuses any schema keyword it does not implement, and is checked against the `jsonschema` package on a corpus of good and bad cards.
 
 ## What's in the pack
 
 ```
 spec/skill-card.schema.json       The card manifest spec (JSON Schema)
-spec/validate_card.py             Dependency-free validator for the same rules
+spec/validate_card.py             Dependency-free validator that applies the schema itself
 gate/send_gate.py                 The send gate (derived from HUIIIM/agent-send-gate, same author)
 cards/weekly-digest/card.json     A conforming card manifest, also the file the gate enforces
 cards/weekly-digest/run_card.py   The runnable story above, with fake executors
@@ -83,6 +83,7 @@ docs/THREAT_MODEL.md              Trust boundary, threats, and the test behind e
 tests/test_skill_card.py          Spec and gate promises, as executable tests
 tests/test_gate_contract.py       The gate's basic contract, restored from agent-send-gate
 tests/test_llm06.py               Prompt-injection and excessive-agency tests
+tests/test_validator_parity.py    Validator and JSON Schema agree on 37 good and bad cards
 ```
 
 ## How it works

@@ -1,11 +1,16 @@
-"""Validate a skill-card manifest against the C-02 card rules.
+"""Validate a skill-card manifest against the card schema.
 
-Standard library only (the JSON Schema in this directory is the
-normative document; this validator enforces the same rules without a
-schema dependency):
+Standard library only. This validator does not restate the rules: it reads
+`spec/skill-card.schema.json`, the normative document, and applies it. It
+implements the JSON Schema keywords that schema uses and refuses any other
+keyword, so the schema cannot grow a rule this validator silently skips.
+`tests/test_validator_parity.py` checks it against the `jsonschema` package
+on a corpus of good and bad cards.
 
-- required sections: card / tools / gate
-- card identity fields present, id and version well-formed
+Key rules the schema carries:
+
+- required sections: card / tools / gate; no unknown keys at any level
+- card identity fields present and non-blank, id and version well-formed
 - every tool declares exactly one tier in {read, draft, send}
 - gate.send_requires_human_approval is true (a card that opts out of
   human approval for sends is not a conforming card)
@@ -17,39 +22,102 @@ import json
 import re
 import sys
 from pathlib import Path
+from typing import Any
 
+SCHEMA_PATH = Path(__file__).resolve().parent / "skill-card.schema.json"
 TIERS = ("read", "draft", "send")
-_ID = re.compile(r"^[a-z0-9][a-z0-9-]{2,63}$")
-_VER = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+$")
+
+# Keywords that only annotate. Everything else must be implemented below.
+_ANNOTATIONS = {"$schema", "$id", "title", "description"}
+_IMPLEMENTED = {
+    "type",
+    "required",
+    "properties",
+    "additionalProperties",
+    "minProperties",
+    "propertyNames",
+    "pattern",
+    "minLength",
+    "enum",
+    "const",
+}
+_TYPES: dict[str, Any] = {
+    "object": dict,
+    "string": str,
+    "boolean": bool,
+    "array": list,
+}
 
 
-def validate(manifest: dict) -> list[str]:
+class SchemaError(ValueError):
+    """The schema uses a keyword this validator does not implement."""
+
+
+def load_schema(path: Path = SCHEMA_PATH) -> dict:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _is_type(value: Any, name: str) -> bool:
+    if name == "integer":
+        return isinstance(value, int) and not isinstance(value, bool)
+    if name == "number":
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+    expected = _TYPES.get(name)
+    if expected is None:
+        raise SchemaError(f"unsupported type {name!r}")
+    if expected is not bool and isinstance(value, bool):
+        return False
+    return isinstance(value, expected)
+
+
+def _check(value: Any, schema: Any, path: str, errors: list[str]) -> None:
+    if schema is True:
+        return
+    if schema is False:
+        errors.append(f"{path or 'manifest'}: is not allowed")
+        return
+    unknown = set(schema) - _IMPLEMENTED - _ANNOTATIONS
+    if unknown:
+        raise SchemaError(f"schema keyword(s) not implemented: {sorted(unknown)}")
+    where = path or "manifest"
+
+    if "type" in schema and not _is_type(value, schema["type"]):
+        errors.append(f"{where}: must be of type {schema['type']}")
+        return
+    if "const" in schema and value != schema["const"]:
+        errors.append(f"{where}: must be {json.dumps(schema['const'])}")
+    if "enum" in schema and value not in schema["enum"]:
+        errors.append(f"{where}: must be one of {schema['enum']}")
+    if isinstance(value, str):
+        if "minLength" in schema and len(value) < schema["minLength"]:
+            errors.append(f"{where}: must not be empty")
+        if "pattern" in schema and not re.search(schema["pattern"], value):
+            errors.append(f"{where}: does not match {schema['pattern']}")
+    if isinstance(value, dict):
+        for key in schema.get("required", []):
+            if key not in value:
+                errors.append(f"{where}: missing required {key!r}")
+        if "minProperties" in schema and len(value) < schema["minProperties"]:
+            errors.append(f"{where}: must declare at least {schema['minProperties']} entry")
+        names = schema.get("propertyNames")
+        props = schema.get("properties", {})
+        extra = schema.get("additionalProperties", True)
+        for key, item in value.items():
+            child = f"{path}.{key}" if path else key
+            if names is not None:
+                _check(key, names, f"{child} (name)", errors)
+            if key in props:
+                _check(item, props[key], child, errors)
+            elif extra is False:
+                errors.append(f"{where}: unknown key {key!r}")
+            else:
+                _check(item, extra, child, errors)
+
+
+def validate(manifest: Any, schema: dict | None = None) -> list[str]:
+    """Return a list of errors; an empty list means the card conforms."""
     errors: list[str] = []
-    if not isinstance(manifest, dict):
-        return ["manifest is not a JSON object"]
-    card = manifest.get("card")
-    if not isinstance(card, dict):
-        errors.append("missing 'card' section")
-    else:
-        for key in ("id", "name", "version", "author", "description", "entry"):
-            if not card.get(key):
-                errors.append(f"card.{key} is required")
-        if card.get("id") and not _ID.match(str(card["id"])):
-            errors.append("card.id must be lowercase slug, 3-64 chars")
-        if card.get("version") and not _VER.match(str(card["version"])):
-            errors.append("card.version must be semver (x.y.z)")
-    tools = manifest.get("tools")
-    if not isinstance(tools, dict) or not tools:
-        errors.append("'tools' must declare at least one tool")
-    else:
-        for name, spec in tools.items():
-            if not isinstance(spec, dict) or spec.get("tier") not in TIERS:
-                errors.append(f"tool {name!r} must declare tier in {TIERS}")
-    gate = manifest.get("gate")
-    if not isinstance(gate, dict):
-        errors.append("missing 'gate' section")
-    elif gate.get("send_requires_human_approval") is not True:
-        errors.append("gate.send_requires_human_approval must be true")
+    _check(manifest, load_schema() if schema is None else schema, "", errors)
     return errors
 
 
@@ -59,7 +127,7 @@ def main(argv: list[str]) -> int:
         return 2
     try:
         manifest = json.loads(Path(argv[1]).read_text(encoding="utf-8"))
-    except Exception as exc:
+    except (OSError, ValueError) as exc:
         print(f"invalid: cannot read manifest: {exc}")
         return 1
     errors = validate(manifest)
