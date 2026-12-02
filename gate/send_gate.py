@@ -344,6 +344,22 @@ class SendGate:
             request_id=request_id,
         )
 
+    def card_capability(self) -> Callable[..., GateResult]:
+        """The only handle a card should be given: a function that calls tools.
+
+        It exposes ``call`` and nothing else, so card code written against
+        it has no ``approve`` or ``execute_approved`` to reach for. This is
+        an interface boundary, not a security boundary: code in the same
+        Python process can still introspect it. Real isolation means
+        running the card in a separate process or sandbox that holds only
+        this capability (see docs/THREAT_MODEL.md).
+        """
+
+        def call(tool: str, **kwargs: Any) -> GateResult:
+            return self.call(tool, **kwargs)
+
+        return call
+
     # -- human side -------------------------------------------------------
 
     def approve(self, request_id: str, approver: str) -> dict:
