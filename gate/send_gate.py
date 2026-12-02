@@ -48,6 +48,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import sys
 import threading
 import time
@@ -265,6 +266,12 @@ class SendGate:
     # When set, approved sends call the executor with the request id under
     # this keyword, so a remote side can deduplicate retries.
     idempotency_kwarg: str | None = None
+    # A request must be decided and executed within this many seconds of
+    # being made; after that it is expired and can never run. None = no limit.
+    ttl_seconds: float | None = 24 * 3600
+    # At most this many requests may wait for a decision at once; further
+    # sends are denied instead of burying the approver. None = no limit.
+    max_pending: int | None = 100
 
     # -- construction -----------------------------------------------------
 
@@ -332,7 +339,15 @@ class SendGate:
             "created_at": self._clock(),
         }
         try:
-            self.store.append(event)
+            with self.store.exclusive():
+                if self.max_pending is not None and len(self.pending()) >= self.max_pending:
+                    self._audit("denied_queue_full", tool=tool)
+                    return GateResult(
+                        "denied",
+                        tool,
+                        f"approval queue is full ({self.max_pending} waiting); nothing was sent",
+                    )
+                self.store.append(event)
         except Exception as exc:
             self._audit("store_unavailable", tool=tool)
             return GateResult("denied", tool, f"approval store unavailable: {exc}")
@@ -362,12 +377,28 @@ class SendGate:
 
     # -- human side -------------------------------------------------------
 
-    def approve(self, request_id: str, approver: str) -> dict:
-        with self._locked():
-            return self._approve(request_id, approver)
+    def approve(self, request_id: str, approver: str, confirm: str | None = None) -> dict:
+        """Record an approval.
 
-    def _approve(self, request_id: str, approver: str) -> dict:
+        ``confirm`` is the second, independent step a human surface should
+        require: the first characters (at least 8) of the request's
+        ``args_sha256``, which the approver reads from the review view. When
+        it is given and does not match, the approval is refused. The CLI
+        always requires it.
+        """
+        with self._locked():
+            return self._approve(request_id, approver, confirm)
+
+    def _approve(self, request_id: str, approver: str, confirm: str | None) -> dict:
         state = self._require_pending(request_id)
+        if confirm is not None:
+            sha = state.get("args_sha256") or ""
+            given = confirm.strip().lower()
+            if len(given) < 8 or not re.fullmatch(r"[0-9a-f]+", given) or not sha.startswith(given):
+                raise GateError(
+                    "confirmation does not match the request's sha256; "
+                    "read the hash from `show` and pass its first 8 or more characters"
+                )
         self.store.append(
             {
                 "type": "approved",
@@ -457,6 +488,9 @@ class SendGate:
             )
         if state.get("last_event") != "approved":
             return GateResult("denied", tool, f"request is {state.get('last_event')}, not approved")
+        if self._is_expired(state):
+            self._audit("denied_expired", tool=tool, request_id=request_id)
+            return GateResult("denied", tool, "request expired before it was executed")
         # The approval is bound to the exact tool and arguments recorded at
         # request time. The fold already takes both from the first pending
         # event only; this re-checks the stored hash against the arguments
@@ -486,12 +520,36 @@ class SendGate:
         self.store.append({**event, "at": self._clock()})
 
     def pending(self) -> list[dict]:
-        """Requests awaiting a decision, oldest first. Quarantined ones are excluded."""
+        """Requests awaiting a decision, oldest first.
+
+        Quarantined and expired requests are excluded; see quarantined() and
+        expired().
+        """
         return [
             state
             for state in self.store.states().values()
-            if state.get("last_event") == "pending" and not state.get("invalid")
+            if state.get("last_event") == "pending"
+            and not state.get("invalid")
+            and not self._is_expired(state)
         ]
+
+    def expired(self) -> list[dict]:
+        """Undecided or unexecuted requests older than ttl_seconds."""
+        return [
+            state
+            for state in self.store.states().values()
+            if state.get("last_event") in ("pending", "approved")
+            and not state.get("invalid")
+            and self._is_expired(state)
+        ]
+
+    def _is_expired(self, state: dict) -> bool:
+        created = state.get("created_at")
+        if self.ttl_seconds is None:
+            return False
+        if not isinstance(created, (int, float)):
+            return True  # no trustworthy age: treat as expired, fail closed
+        return self._clock() - created > self.ttl_seconds
 
     def quarantined(self) -> list[dict]:
         """Requests whose log broke the lifecycle rules. They can never execute."""
@@ -515,6 +573,8 @@ class SendGate:
             raise GateError(f"no such request: {request_id}")
         if state.get("invalid"):
             raise GateError(f"request {request_id} is quarantined: {state['invalid']}")
+        if state.get("last_event") == "pending" and self._is_expired(state):
+            raise GateError(f"request {request_id} has expired; it can no longer be decided")
         if state.get("last_event") != "pending":
             raise GateError(f"request {request_id} is {state.get('last_event')}, not pending")
         return state
@@ -534,36 +594,54 @@ class SendGate:
 
 
 def main(argv: list[str] | None = None) -> int:
+    from . import review
+
     parser = argparse.ArgumentParser(prog="send_gate", description="Human side of the send gate")
     parser.add_argument("--store", required=True, help="path to the approval store (JSON lines)")
     sub = parser.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("list", help="list pending approval requests")
-    for name in ("approve", "deny"):
-        p = sub.add_parser(name)
-        p.add_argument("request_id")
-        p.add_argument("--by", required=True, help="who is deciding (recorded in the audit log)")
+    sub.add_parser("list", help="one line per pending request; review each with `show`")
+    show = sub.add_parser("show", help="the full request: tool, every argument, hash, warnings")
+    show.add_argument("request_id")
+    approve = sub.add_parser("approve", help="approve after reading `show`")
+    approve.add_argument("request_id")
+    approve.add_argument("--by", required=True, help="who is deciding (recorded in the audit log)")
+    approve.add_argument(
+        "--confirm",
+        required=True,
+        help="the first 8+ characters of the request's sha256, as printed by `show`",
+    )
+    deny = sub.add_parser("deny", help="deny a request; a denial is final")
+    deny.add_argument("request_id")
+    deny.add_argument("--by", required=True, help="who is deciding (recorded in the audit log)")
     args = parser.parse_args(argv)
 
     gate = SendGate(manifest={}, executors={}, store=ApprovalStore(Path(args.store)))
-    if args.cmd == "list":
-        try:
-            pending, quarantined = gate.pending(), gate.quarantined()
-        except (OSError, StoreCorrupt) as exc:
-            print(f"refused: approval store unreadable: {exc}", file=sys.stderr)
-            return 1
-        for state in pending:
-            args_json = json.dumps(state.get("args", {}), ensure_ascii=False)
-            print(f"{state['request_id']}  {state['tool']}  args={args_json}")
-        for state in quarantined:
-            print(f"{state['request_id']}  QUARANTINED  {state['invalid']}", file=sys.stderr)
-        return 0
+    now = time.time()
     try:
+        if args.cmd == "list":
+            pending, quarantined, expired = gate.pending(), gate.quarantined(), gate.expired()
+            for state in pending:
+                print(review.summary_line(state, now))
+            for state in quarantined:
+                print(f"{state['request_id']}  QUARANTINED  {state['invalid']}", file=sys.stderr)
+            for state in expired:
+                print(f"{state['request_id']}  EXPIRED", file=sys.stderr)
+            return 0
+        if args.cmd == "show":
+            found = gate.store.request_state(args.request_id)
+            if found is None:
+                raise GateError(f"no such request: {args.request_id}")
+            print(review.render(found, now))
+            return 0
         if args.cmd == "approve":
-            gate.approve(args.request_id, args.by)
+            gate.approve(args.request_id, args.by, confirm=args.confirm)
             print(f"approved {args.request_id} by {args.by}")
         else:
             gate.deny(args.request_id, args.by)
             print(f"denied {args.request_id} by {args.by}")
+    except (OSError, StoreCorrupt) as exc:
+        print(f"refused: approval store unreadable: {exc}", file=sys.stderr)
+        return 1
     except GateError as exc:
         print(f"refused: {exc}", file=sys.stderr)
         return 1

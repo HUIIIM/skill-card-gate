@@ -9,7 +9,7 @@ An open spec for feed-native skill cards - small skills that ride next to a post
 <img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-green"/>
 <img alt="Python 3.10+" src="https://img.shields.io/badge/python-3.10%2B-blue"/>
 <img alt="Dependencies: none" src="https://img.shields.io/badge/dependencies-none-brightgreen"/>
-<img alt="Tests" src="https://img.shields.io/badge/tests-84%20passing-brightgreen"/>
+<img alt="Tests" src="https://img.shields.io/badge/tests-95%20passing-brightgreen"/>
 </p>
 
 ---
@@ -29,19 +29,35 @@ card: trying to share the digest to the feed (tier=send)
   -> [pending] send blocked: recorded as a pending approval request; nothing was sent
 ```
 
-The human side is three commands:
+The human side is four commands. `list` shows one line per request. `show` prints the whole request: every argument in full, its hash and its age. Hidden or reordering characters are escaped and look-alike words are flagged. `approve` needs the first characters of that hash, so approving is a second, separate step from reading:
 
 ```
 $ python -m gate.send_gate --store card_store.jsonl list
-00540c7a4963  feed.share  args={"text": "Weekly digest\n\n- Mon: shipped the migration brief..."}
+c81ff7f4e217  feed.share  sha256:86340dd84803  0s old
 
-$ python -m gate.send_gate --store card_store.jsonl approve 00540c7a4963 --by you
-approved 00540c7a4963 by you
+$ python -m gate.send_gate --store card_store.jsonl show c81ff7f4e217
+request   c81ff7f4e217
+tool      feed.share
+sha256    86340dd84803141ba5fb0689e8c658ef34c2f2559ddc79952124beb114782795
+created   0s old
+arguments:
+  text:
+    | Weekly digest
+    |
+    | - Mon: shipped the migration brief; apex domain live on the new host.
+    | - Wed: contrast gate caught a footer contrast bug on mobile - fixed same day.
+    | - Fri: weekly notes published; three follow-ups opened for next week.
+To approve, confirm the hash: --confirm 86340dd8
 
-$ python cards/weekly-digest/run_card.py execute 00540c7a4963
+$ python -m gate.send_gate --store card_store.jsonl approve c81ff7f4e217 --by you --confirm 86340dd8
+approved c81ff7f4e217 by you
+
+$ python cards/weekly-digest/run_card.py execute c81ff7f4e217
 [executed] approved send executed
   -> SHARED to feed: Weekly digest (232 chars)
 ```
+
+A request must be decided and executed within 24 hours (`ttl_seconds`), and at most 100 may wait at once (`max_pending`). Further sends are denied rather than burying the approver. `execute` exits non-zero when it does not send.
 
 Approvals are single-use. Execution is claimed under an exclusive lock on the store, so a repeated or concurrent execute answers `[denied] already executed; approvals are single-use`, from the same process or from another one on the same host. The limits of that guarantee in the reference implementation are stated under [Limits](#limits).
 
@@ -52,7 +68,7 @@ git clone https://github.com/HUIIIM/skill-card-gate
 cd skill-card-gate
 python spec/validate_card.py cards/weekly-digest/card.json   # check a card against the spec
 python cards/weekly-digest/run_card.py                       # watch a send get blocked
-python -m pytest tests/ -q                                   # 84 tests + 2 known-gap xfails
+python -m pytest tests/ -q                                   # 95 tests + 2 known-gap xfails
 ```
 
 No runtime dependencies. Python 3.10+, standard library only. (The test suite uses pytest — a development dependency, not needed to run the gate.)
@@ -76,6 +92,7 @@ Undeclared means denied: a tool missing from the manifest gets no default tier, 
 spec/skill-card.schema.json       The card manifest spec (JSON Schema)
 spec/validate_card.py             Dependency-free validator that applies the schema itself
 gate/send_gate.py                 The send gate (derived from HUIIIM/agent-send-gate, same author)
+gate/review.py                    The approval view: full content, hash, age, character warnings
 cards/weekly-digest/card.json     A conforming card manifest, also the file the gate enforces
 cards/weekly-digest/run_card.py   The runnable story above, with fake executors
 CHECKLIST.md                      Pre-publish self-audit for card authors and hosts
@@ -84,6 +101,7 @@ tests/test_skill_card.py          Spec and gate promises, as executable tests
 tests/test_gate_contract.py       The gate's basic contract, restored from agent-send-gate
 tests/test_llm06.py               Prompt-injection and excessive-agency tests
 tests/test_validator_parity.py    Validator and JSON Schema agree on 37 good and bad cards
+tests/test_approval_surface.py    Review view, hash confirmation, expiry, queue cap, exit codes
 ```
 
 ## How it works
@@ -101,7 +119,7 @@ tests/test_validator_parity.py    Validator and JSON Schema agree on 37 good and
 - **Known gaps are tracked as tests.** `docs/THREAT_MODEL.md` lists every threat with its status, and each open gap is a strict `xfail` test in `tests/test_llm06.py`.
 - **It is not the sandbox.** The gate governs outbound sends, not what card code may run. Hosts still sandbox execution; this spec is the missing second layer, not a replacement for the first.
 - **Approval quality is on the human.** The gate guarantees a human sees the real content and destination before anything leaves. It cannot make them read it.
-- **The reference gate is not yet a hardened security control.** Known gaps, tracked in issue #4: a writer with raw store access can still append a correctly chained approval line for a request nobody approved (tool or argument substitution, replay after a send, and concurrent double execution *are* refused; approvals are not yet authenticated, so a writer with raw store access is inside the trust boundary, which is why the gate must run outside the card's process); the lock is a local file lock, so the store must not be shared across hosts without a database-backed store; the pending queue has no cap or expiry yet; CLI approver identity is recorded as given, not authenticated.
+- **The reference gate is not yet a hardened security control.** Known gaps, tracked in issue #4: a writer with raw store access can still append a correctly chained approval line for a request nobody approved (tool or argument substitution, replay after a send, and concurrent double execution *are* refused; approvals are not yet authenticated, so a writer with raw store access is inside the trust boundary, which is why the gate must run outside the card's process); the lock is a local file lock, so the store must not be shared across hosts without a database-backed store; CLI approver identity is recorded as given, not authenticated.
 
 ## Series
 

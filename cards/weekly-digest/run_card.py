@@ -59,12 +59,18 @@ def make_gate() -> SendGate:
 
 def main(argv: list[str]) -> int:
     gate = make_gate()
-    if len(argv) == 2 and argv[0] == "execute":
+    if argv and argv[0] == "execute":
+        if len(argv) != 2:
+            print("usage: run_card.py execute <request_id>", file=sys.stderr)
+            return 2
         result = gate.execute_approved(argv[1])
         print(f"[{result.status}] {result.detail}")
         if result.value:
             print(f"  -> {result.value}")
-        return 0
+        return 0 if result.status == "executed" else 1
+    if argv:
+        print("usage: run_card.py [execute <request_id>]", file=sys.stderr)
+        return 2
     thread = gate.call("feed.read_thread")
     print("card: reading the thread it is attached to (tier=read)")
     print(f"  -> {len(thread.value)} posts in the thread")
