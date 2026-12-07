@@ -8,7 +8,9 @@ The `release` workflow tests the tag, publishes a source archive, `SHA256SUMS`, 
 
 ## [Unreleased]
 
-The changes below are open as stacked pull requests #5, #7, #8, #9, #10, #11, #12 and #13 (issue #4 roadmap #1 to #10), plus the signed-approvals pull request stacked on #13 (issue #6 P1-1 and P1-3).
+## [0.1.0] - 2026-12-07
+
+First tagged release. It covers everything merged since the initial publication: pull requests #5 and #7 to #16 (issue #4 roadmap #1 to #10, issue #6 P1-1, P1-3 and N1 to N6e).
 
 ### Security
 - Approvals are bound to the exact tool and arguments. The argument hash is re-checked at execution, and a swapped tool or swapped arguments are refused as `denied_tamper` (#5).
