@@ -8,6 +8,9 @@ The `release` workflow tests the tag, publishes a source archive, `SHA256SUMS`, 
 
 ## [Unreleased]
 
+### Added
+- CI: the `ivv-gate` workflow sets the commit status `ivv/verdict` on each pull request's head from the independent verdict comments. It uses the shared `standards/ivv_gate.py` from `HUIIIM/.github`, pinned to a commit. It never checks out or runs the pull request's code. The status binds merges only once `ivv/verdict` is a required check on `main`, which is a repository setting (issue #4, gate package item 2).
+
 ## [0.1.0] - 2026-12-07
 
 First tagged release. It covers everything merged since the initial publication: pull requests #5 and #7 to #16 (issue #4 roadmap #1 to #10, issue #6 P1-1, P1-3 and N1 to N6e).
