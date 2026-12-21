@@ -30,8 +30,15 @@ on:
 permissions:
   contents: read
 
+# One group per pull request source: the head repository and branch for a
+# workflow_run, the PR number for a comment. A bare branch name alone could
+# collide across forks (two `patch-1` branches) or with a PR number, and
+# cancel-in-progress would then cancel another PR's gate run.
 concurrency:
-  group: ivv-gate-${{ github.event.workflow_run.head_branch || github.event.issue.number }}
+  group: >-
+    ivv-gate-${{ github.event_name == 'workflow_run'
+    && format('run-{0}:{1}', github.event.workflow_run.head_repository.full_name, github.event.workflow_run.head_branch)
+    || format('pr-{0}', github.event.issue.number) }}
   cancel-in-progress: true
 
 jobs:
