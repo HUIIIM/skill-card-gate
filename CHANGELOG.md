@@ -14,6 +14,7 @@ The `release` workflow tests the tag, publishes a source archive, `SHA256SUMS`, 
 ### Changed
 - Dependabot groups every `github/codeql-action` update (init, analyze, upload-sarif) into one pull request. Separate bumps had left the steps on different versions, and CodeQL fails on that (#27, #28; earlier #17, #18).
 - CI: `ivv-gate` now runs when the `ci` workflow completes for a pull request (`workflow_run`), instead of on `pull_request_target`. GitHub blocks `pull_request_target` by default on public repositories, so every pull-request run of the gate had ended in `startup_failure` and only verdict comments set `ivv/verdict` (issue #4, H5). The job still runs from the default branch, never checks out the pull request's code, and writes only the status.
+- CI: the `ivv-gate` concurrency group is keyed on the head repository and branch (for `workflow_run`) or the PR number (for comments), so two fork PRs with the same branch name, or a branch named like a PR number, no longer cancel each other's gate run (assessor note on #33).
 
 ## [0.1.0] - 2026-12-07
 
