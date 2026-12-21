@@ -3,18 +3,27 @@
 # independent verdict comments, using the fleet's own gate script
 # (HUIIIM/.github standards/ivv_gate.py) at a pinned commit.
 #
-# Safety: pull_request_target and issue_comment run THIS file from the
-# default branch, so a PR cannot rewrite its own gate. The PR's code is never
-# checked out or run; only the pinned .github commit is checked out, and the
-# job reads PR metadata/comments through the API and writes one status.
+# Triggers:
+# - workflow_run: when the `ci` workflow completes for a pull request. This
+#   replaces pull_request_target, which GitHub blocks by default on public
+#   repositories (every such run here ended in startup_failure; issue #4, H5).
+# - issue_comment: when a verdict comment is added, edited or deleted.
+#
+# Safety: workflow_run and issue_comment both run THIS file from the default
+# branch with the default branch's token, so a PR cannot rewrite its own gate.
+# The PR's code is never checked out or run; only the pinned .github commit is
+# checked out. The job reads PR metadata and comments through the API and
+# writes one status. Event values reach the shell only through env, never
+# through `${{ }}` inside `run:`.
 #
 # To make it binding, add `ivv/verdict` to the required status checks of main
 # and pin its source to GitHub Actions (one admin setting).
 name: ivv-gate
 
 on:
-  pull_request_target:
-    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
   issue_comment:
     types: [created, edited, deleted]
 
@@ -22,12 +31,14 @@ permissions:
   contents: read
 
 concurrency:
-  group: ivv-gate-${{ github.event.pull_request.number || github.event.issue.number }}
+  group: ivv-gate-${{ github.event.workflow_run.head_branch || github.event.issue.number }}
   cancel-in-progress: true
 
 jobs:
   gate:
-    if: github.event_name == 'pull_request_target' || github.event.issue.pull_request
+    if: >-
+      (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request') ||
+      (github.event_name == 'issue_comment' && github.event.issue.pull_request)
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -36,16 +47,45 @@ jobs:
       issues: read
       statuses: write
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - name: Find the pull request
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          RUN_PRS: ${{ toJSON(github.event.workflow_run.pull_requests) }}
+          HEAD_OWNER: ${{ github.event.workflow_run.head_repository.owner.login }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+        run: |
+          if [ "$EVENT_NAME" = "issue_comment" ]; then
+            n="$ISSUE_NUMBER"
+          else
+            # Same-repository PRs are listed on the run; fork PRs are not, so
+            # look those up by head owner and branch.
+            n=$(jq -r '.[0].number // empty' <<<"$RUN_PRS")
+            if [ -z "$n" ] && [ -n "$HEAD_OWNER" ] && [ -n "$HEAD_BRANCH" ]; then
+              n=$(gh api -X GET "repos/$GITHUB_REPOSITORY/pulls" -f state=open \
+                -f head="$HEAD_OWNER:$HEAD_BRANCH" --jq '.[0].number // empty')
+            fi
+          fi
+          if [[ "$n" =~ ^[0-9]+$ ]]; then
+            echo "number=$n" >> "$GITHUB_OUTPUT"
+          else
+            echo "No open pull request for this event; nothing to gate."
+          fi
+      - if: steps.pr.outputs.number != ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           repository: HUIIIM/.github
           ref: ef51a812fc360c26814684b842fce368918ac6b4  # .github main, 2026-12-07 (ivv_gate.py identical at 5fd41e3)
           persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+      - if: steps.pr.outputs.number != ''
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: "3.12"
       - name: Set ivv/verdict on the PR head
+        if: steps.pr.outputs.number != ''
         env:
           GITHUB_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
+          PR_NUMBER: ${{ steps.pr.outputs.number }}
         run: python3 standards/ivv_gate.py "$GITHUB_REPOSITORY" "$PR_NUMBER"
