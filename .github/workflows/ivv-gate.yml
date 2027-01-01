@@ -84,7 +84,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           repository: HUIIIM/.github
-          ref: ef51a812fc360c26814684b842fce368918ac6b4  # .github main, 2026-12-07 (ivv_gate.py identical at 5fd41e3)
+          ref: 392014421b8fed1fe56debce21fc0638cecdb517  # .github #225 merge, 2027-01-01 (IVV v1.4: coverage = verdict on record)
           persist-credentials: false
       - if: steps.pr.outputs.number != ''
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
